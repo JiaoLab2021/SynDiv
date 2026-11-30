@@ -2,8 +2,7 @@ name: CI
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
 
 env:
@@ -11,46 +10,41 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    
-    env:
-      DATA_DIR: ./test
-
-    strategy:
-      matrix:
-        cmake-version: [3.12]
-        compiler: [gcc-9]
+    runs-on: ubuntu-24.04
 
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v3
-      with:
-        submodules: 'recursive'
+    - uses: actions/checkout@v4
 
-    - name: Print environment info
-      run: |
-        echo "Environment info:"
-        gcc --version
-        g++ --version
-        cmake --version
-        uname -a
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.9"
 
     - name: Install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libz-dev build-essential g++-9
+        sudo apt-get install -y build-essential cmake zlib1g-dev samtools minimap2
+        pip install numpy pandas psutil
 
-    - name: Set GCC version
+    - name: Set GCC version to 9
       run: |
+        sudo apt-get install -y gcc-9 g++-9
         sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-9 100
         sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-9 100
+        gcc --version
+        g++ --version
 
-    - name: Build project
+    - name: Build and install
       run: |
-        cmake . -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} -DCMAKE_CXX_STANDARD=17 -DCMAKE_CXX_FLAGS="-include cstdint"
-        make
+        cmake . -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} -DCMAKE_INSTALL_PREFIX=$RUNNER_TEMP/syndiv
+        make -j2 install
 
     - name: Run tests
       run: |
-        echo "Testing"
-        # ./graphvcf count -v $DATA_DIR/test.vcf.gz
+        S=$RUNNER_TEMP/syndiv/bin
+        $S/SynDiv -h
+        $S/SynDiv_p -h
+        $S/genome2SynDiv_config -h
+        cd test
+        $S/SynDiv -r genome/refgenome.fa -c configuration.txt --dir $RUNNER_TEMP/run --jobs 2 --threads 2
+        test -s $RUNNER_TEMP/run/cal/SynDiv.cal.out
+        test -s $RUNNER_TEMP/run/SynDiv.win.out

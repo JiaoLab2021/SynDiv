@@ -5,9 +5,13 @@ package:
 source:
   path: .
 
+build:
+  include_recipe: false
+
 requirements:
   build:
     - cmake >=3.12
+    - make
     - gcc >=7.3.0
     - python
     - zlib
@@ -16,7 +20,7 @@ requirements:
   run:
     - cmake >=3.12
     - gcc >=7.3.0
-    - python =3.6
+    - python
     - zlib
     - samtools >=1.15
     - minimap2 >=2.20
@@ -24,6 +28,13 @@ requirements:
     - numpy
     - pysam
     - psutil
+
+test:
+  commands:
+    - SynDiv -h
+    - SynDiv_p -h
+    - genome2SynDiv_config -h
+    - test -x "$PREFIX/bin/SynDiv_c"
 
 channels:
     - bioconda
