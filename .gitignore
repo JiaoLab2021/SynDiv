@@ -12,3 +12,5 @@ install_manifest.txt
 /SynDiv
 /SynDiv_p
 /genome2SynDiv_config
+/conda_build/
+docs/_build/

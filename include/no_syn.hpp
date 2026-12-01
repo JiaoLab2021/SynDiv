@@ -1,40 +1,21 @@
-#ifndef NO_SYN_HPP
-#define NO_SYN_HPP
-#include <iostream>
-#include <fstream>
-#include <vector>
-#include <algorithm>
-#include "zlib.h"
+#pragma once
+#include <cstdint>
+#include <iterator>
 #include <map>
+#include <sstream>
+#include <stdexcept>
+#include <string>
 #include <tuple>
-#include <regex>
-#include <string.h>
-#include <malloc.h>
-#include <getopt.h>
+#include <unordered_map>
+#include <vector>
 
-#include "kseq.h"
-#include "get_time.hpp"
-#include "strip_split_join.hpp"
-#include "save.hpp"
 #include "GzChunkReader.hpp"
-#include "ThreadPool.hpp"
 #include "cal.hpp"
+#include "strip_split_join.hpp"
 
 using namespace std;
 
-// define parameter checking macro
-#define PARAMETER_CHECK(param, paramLen, actualLen) ((strncmp(argv[i], param, min(actualLen, paramLen))== 0) && (actualLen == paramLen))
-
-void help_no_syn(char* argv[]);
-int main_no_syn(int argc, char* argv[]);
-
-// debug
-extern bool debugNoSyn;
-
 namespace NOSYN {
-    // open file
-    KSEQ_INIT(gzFile, gzread)
-
     // Chromosome length of all query genomes
     class LENGTH
     {
@@ -47,7 +28,7 @@ namespace NOSYN {
         unordered_map<string, unordered_map<string, uint32_t> > sampleChrLenMap;  // map<sample, map<chr, chrLen> >
     public:
         LENGTH(
-            vector<string> lengthsVec, 
+            vector<string> lengthsVec,
             vector<string> lengthsTitles
         ) {
             lengthsVec_ = lengthsVec;
@@ -55,12 +36,8 @@ namespace NOSYN {
         }
         ~LENGTH() {}
 
-        /**
-         * @brief open file
-         * 
-         * @return void
-        **/
-        void index_lengths() {
+        // Read the chromosome lengths of every sample.
+        void load_lengths() {
             for (size_t i = 0; i < lengthsVec_.size(); i++) {
                 // chromosome length file
                 string lengthFileName = lengthsVec_[i];
@@ -98,48 +75,35 @@ namespace NOSYN {
 
                     // Check whether the number of columns meets the requirements
                     if (lineVec.size() != 2) {
-                        cerr << "[" << __func__ << "::" << getTime() << "] "
-                            << "Error: the number of columns is not 2 -> " << line << endl;
-                        exit(1);
+                        throw runtime_error("'" + lengthFileName + "': the number of columns is not 2 -> " + line);
                     }
 
                     // Chromosome number and length information
                     string chromosome = lineVec[0];
                     uint32_t chrLen = stol(lineVec[1]);
-                    
+
                     // storage
                     sampleChrLenMap[sampleName][chromosome] = chrLen;
                 }
             }
         }
 
-        /**
-         * @brief Get chromosome length
-         * 
-         * @param sample Sample name
-         * @param chr    chromosome
-         * 
-         * @return uint32_t
-        **/
+        // The length of a chromosome of a sample.
         uint32_t get_length(
-            const string & sample, 
+            const string & sample,
             const string & chr
         ) {
             // Find chromosome length
             // sample
-            auto fintIter1 = sampleChrLenMap.find(sample);
+            auto findIter1 = sampleChrLenMap.find(sample);
             // If not, report an error
-            if (fintIter1 == sampleChrLenMap.end()) {
-                cerr << "[" << __func__ << "::" << getTime() << "] "
-                    << "Error: '" << sample << "' not present in chromosome length file." << endl;
-                exit(1);
+            if (findIter1 == sampleChrLenMap.end()) {
+                throw runtime_error("'" + sample + "' has no --lengths file.");
             }
             // find chromosome
-            auto findIter2 = fintIter1->second.find(chr);
-            if (findIter2 == fintIter1->second.end()) {
-                cerr << "[" << __func__ << "::" << getTime() << "] "
-                    << "Error: the length of '" << chr << "' was not found -> " << sample << endl;
-                exit(1);
+            auto findIter2 = findIter1->second.find(chr);
+            if (findIter2 == findIter1->second.end()) {
+                throw runtime_error("the length of '" + chr + "' was not found for " + sample + ".");
             }
 
             // chromosome length
@@ -148,7 +112,7 @@ namespace NOSYN {
     };
 
 
-    // Make CALNAME::SYNCOOR a base class
+    // The coor table (as read by cal) and the non-syntenic regions found from it
     class NOSYNCOOR:public CALNAME::SYNCOOR
     {
     private:
@@ -169,7 +133,8 @@ namespace NOSYN {
         void find_no_syn_coor(
             LENGTH & lengthClass
         );
+
+        // Write the non-syntenic coordinates.
+        void save_result(const string & outputFileName);
     };
 }
-
-#endif

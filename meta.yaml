@@ -1,6 +1,8 @@
+{% set release = load_file_regex(load_file='include/ProgramMetadata.hpp', regex_pattern='version *= *"([0-9.]+)-r([0-9]+)"', from_recipe_dir=True) %}
+
 package:
   name: syndiv
-  version: 1.1.5
+  version: {{ release.group(1) }}_r{{ release.group(2) }}
 
 source:
   path: .
@@ -10,7 +12,7 @@ build:
 
 requirements:
   build:
-    - cmake >=3.12
+    - cmake >=3.15
     - make
     - gcc >=7.3.0
     - python
@@ -18,23 +20,26 @@ requirements:
     - rhash
 
   run:
-    - cmake >=3.12
+    - cmake >=3.15
     - gcc >=7.3.0
-    - python
+    - python >=3.8
     - zlib
     - samtools >=1.15
     - minimap2 >=2.20
     - pandas
     - numpy
     - pysam
-    - psutil
 
 test:
   commands:
+    - SynDiv --version
+    - SynDiv_p --version
+    - genome2SynDiv_config --version
+    - SynDiv_c --version
     - SynDiv -h
-    - SynDiv_p -h
-    - genome2SynDiv_config -h
-    - test -x "$PREFIX/bin/SynDiv_c"
+    - SynDiv_c -h
+    - test "$(readlink $PREFIX/bin/SynDiv)" = SynDiv.py
+    - test -f "$PREFIX/etc/conda/activate.d/syndiv.sh"
 
 channels:
     - bioconda

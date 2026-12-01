@@ -1,83 +1,49 @@
-#ifndef MULTIINTER_HPP
-#define MULTIINTER_HPP
-#include <iostream>
-#include <fstream>
-#include <iterator>
-#include <vector>
-#include <algorithm>
-#include "zlib.h"
+#pragma once
+#include <cstdint>
 #include <map>
-#include <climits>
-#include <cstring>
-#include <getopt.h>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 #include "save.hpp"
 #include "GzChunkReader.hpp"
 
 using namespace std;
 
-// define parameter checking macro
-#define PARAMETER_CHECK(param, paramLen, actualLen) ((strncmp(argv[i], param, min(actualLen, paramLen))== 0) && (actualLen == paramLen))
-
-extern bool debugMultiinter;
-
-void help_multiinter(char* argv[]);
-int main_multiinter(int argc, char* argv[]);
-
 namespace MULTIINTER
 {
-    /**
-     * @brief build syn index for syri.out
-     * 
-     * @param inputFileName   the output of syri
-     * 
-     * @return pair<lineName, chrSynVecMap>        pair<lineName, map<chromosome, vector<pair<refStart, refEnd>>>>
-    **/
-    pair<string, map<string, vector<pair<uint32_t, uint32_t> > > > build_syn_index(
+    // Load the SYNAL intervals of every syri.out file.
+    map<string, map<string, vector<pair<uint32_t, uint32_t> > > > load_syn_intervals(
+        const vector<string> & inputFiles,
+        const vector<string> & inputTitles
+    );
+
+
+    // Read the merged SYNAL intervals of one syri.out file.
+    pair<string, map<string, vector<pair<uint32_t, uint32_t> > > > read_syn_intervals(
         const string & inputFileName
     );
 
 
-    /**
-     * @brief Find set
-     * 
-     * @param chrLineSynVecMap          map<string, map<string, vector<pair<uint32_t, uint32_t> > > >, map<chromosome, map<lineName, vector<pair<refStart, refEnd>>>>
-     * 
-     * @return pair(outChrStartEndLineVecMap, idxLineMap)   pair(map<chr, map<refStart, vector<tuple<refEnd, vector<lineName>>>>>, store the index and name of the line)
-    **/
-    pair<map<string, map<uint32_t, vector<tuple<uint32_t, vector<string> > > > >, map<uint32_t, string> > syn_multiinter_find(
+    // Split each chromosome into intervals with one set of syntenic samples (inclusive, no shared bases).
+    pair<map<string, map<uint32_t, vector<tuple<uint32_t, vector<string> > > > >, map<uint32_t, string> > find_shared_intervals(
         const map<string, map<string, vector<pair<uint32_t, uint32_t> > > > & chrLineSynVecMap
     );
-    
 
-    /**
-     * @brief Find set _find
-     * 
-     * @param synVec      vector<pair<uint32_t, uint32_t > >, vector<pair<refStart, refEnd> >
-     * 
-     * @return tuple<uint32_t, uint32_t, vector<string> >  make_tuple(outStart, outEnd, lineName)
-    **/
+
+    // The next interval from the current part of each sample: its start, its end before the next change, and its samples.
     tuple<uint32_t, uint32_t, vector<string> > loc_find(
-        const vector<pair<uint32_t, uint32_t > > synVec, 
+        const vector<pair<uint32_t, uint32_t > > & synVec,
         const map<uint32_t, string> & idxLineMap
     );
 
 
-    /**
-     * @brief save result
-     * 
-     * @param outChrStartEndLineVecMap    const map<chr, map<refStart, vector<tuple<refEnd, vector<lineName> > > > >
-     * @param idxLineMap                  map<index, lineName>
-     * @param outputName                  Output file name
-     * 
-     * @return tuple<uint32_t, uint32_t, vector<string> >  make_tuple(outStart, outEnd, lineName)
-    **/
+    // Write the intervals: chromosome, start, end, number of samples, their names and one 0/1 column per sample.
     int save_result(
-        const map<string, map<uint32_t, vector<tuple<uint32_t, vector<string> > > > > & outChrStartEndLineVecMap, 
-        map<uint32_t, string> idxLineMap, 
+        const map<string, map<uint32_t, vector<tuple<uint32_t, vector<string> > > > > & outChrStartEndLineVecMap,
+        map<uint32_t, string> idxLineMap,
         const string & outputName
     );
 
 }
-
-#endif

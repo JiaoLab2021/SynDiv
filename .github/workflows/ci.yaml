@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 env:
   BUILD_TYPE: Release
@@ -23,7 +24,7 @@ jobs:
       run: |
         sudo apt-get update
         sudo apt-get install -y build-essential cmake zlib1g-dev samtools minimap2
-        pip install numpy pandas psutil
+        pip install numpy pandas pysam
 
     - name: Set GCC version to 9
       run: |
@@ -35,16 +36,38 @@ jobs:
 
     - name: Build and install
       run: |
-        cmake . -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} -DCMAKE_INSTALL_PREFIX=$RUNNER_TEMP/syndiv
-        make -j2 install
+        cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} -DCMAKE_INSTALL_PREFIX=$RUNNER_TEMP/syndiv
+        cmake --build build -j 2
+        cmake --install build
+
+    - name: Check the installation
+      run: |
+        S=$RUNNER_TEMP/syndiv/bin
+        cd /
+        test "$(readlink $S/SynDiv)" = SynDiv.py
+        test "$($S/SynDiv --version)" = "$($S/SynDiv_c --version)"
+        test "$($S/SynDiv_p --version)" = "$($S/SynDiv_c --version)"
+        test "$($S/genome2SynDiv_config --version)" = "$($S/SynDiv_c --version)"
+        for c in SynDiv SynDiv_p genome2SynDiv_config SynDiv_c; do $S/$c -h > /dev/null; done
+        for c in multiinter coor no_syn cal window Fst; do $S/SynDiv_c $c -h > /dev/null; done
+        bash -n $S/completion/syndiv.bash
 
     - name: Run tests
       run: |
         S=$RUNNER_TEMP/syndiv/bin
-        $S/SynDiv -h
-        $S/SynDiv_p -h
-        $S/genome2SynDiv_config -h
+        W=$RUNNER_TEMP/run
         cd test
-        $S/SynDiv -r genome/refgenome.fa -c configuration.txt --dir $RUNNER_TEMP/run --jobs 2 --threads 2
-        test -s $RUNNER_TEMP/run/cal/SynDiv.cal.out
-        test -s $RUNNER_TEMP/run/SynDiv.win.out
+        $S/SynDiv --reference genome/refgenome.fa --config configuration.txt --dir $W --jobs 2 --threads 2
+        test -s $W/cal/SynDiv.cal.out
+        test -s $W/SynDiv.win.out
+        test "$(wc -l < $W/no_syn_alignment/SynDiv.no_syn_alignment.out)" -ge 1
+        cut -f 1,2 configuration.txt > $RUNNER_TEMP/genomes.txt
+        $S/SynDiv_p --input $W/no_syn/SynDiv.no_syn.out --config $RUNNER_TEMP/genomes.txt --dir $RUNNER_TEMP/run_p --jobs 2
+        cmp $W/no_syn_alignment/An-1_Cvi.syn.out $RUNNER_TEMP/run_p/no_syn_alignment/An-1_Cvi.syn.out
+        head -3 configuration.txt > $RUNNER_TEMP/group1.txt
+        tail -4 configuration.txt > $RUNNER_TEMP/group2.txt
+        $S/SynDiv -r genome/refgenome.fa -c $RUNNER_TEMP/group1.txt --dir $RUNNER_TEMP/run_1 --jobs 2 --threads 2
+        $S/SynDiv -r genome/refgenome.fa -c $RUNNER_TEMP/group2.txt --dir $RUNNER_TEMP/run_2 --jobs 2 --threads 2
+        $S/SynDiv_c Fst -c $RUNNER_TEMP/run_1/cal/SynDiv.cal.out $RUNNER_TEMP/run_2/cal/SynDiv.cal.out $W/cal/SynDiv.cal.out -o $RUNNER_TEMP/fst.out
+        test -s $RUNNER_TEMP/fst.out
+        ! $S/SynDiv --reference missing.fa --config configuration.txt --dir $RUNNER_TEMP/fail

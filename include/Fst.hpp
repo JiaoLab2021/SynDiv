@@ -1,34 +1,20 @@
-#ifndef FST_HPP
-#define FST_HPP
-#include <iostream>
-#include <fstream>
-#include <vector>
-#include <algorithm>
-#include "zlib.h"
-#include <map>
-#include <numeric>
-#include <tuple>
-#include <string.h>
-#include <getopt.h>
+#pragma once
+#include <cctype>
 #include <cmath>
-#include <stdexcept>
-#include <tuple>
+#include <cstdint>
 #include <iterator>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
 
-#include "kseq.h"
-#include "get_time.hpp"
-#include "strip_split_join.hpp"
-#include "save.hpp"
 #include "GzChunkReader.hpp"
+#include "logger.hpp"
+#include "save.hpp"
 
 using namespace std;
-
-// define parameter checking macro
-#define PARAMETER_CHECK(param, paramLen, actualLen) ((strncmp(argv[i], param, min(actualLen, paramLen))== 0) && (actualLen == paramLen))
-
-void help_Fst(char* argv[]);
-int main_Fst(int argc, char* argv[]);
-
 
 namespace Fst {
 
@@ -49,26 +35,15 @@ private:
     vector<std::unique_ptr<GzChunkReader> > gzReaderVec_;  // File handle
 
 
-    /**
-     * @brief Get the number of populations
-     * 
-     * @return uint32_t
-     */
+    // The number of genomes n from the number of genome pairs n(n-1)/2; 0 if states_number is not such a count.
     uint32_t calculateN_(uint32_t states_number) {
-        double discriminant = 1 + 8.0 * states_number;
-        if (discriminant < 0) {
-            throw std::invalid_argument("Invalid states_number: discriminant is negative.");
-        }
-        double n = (1 + std::sqrt(discriminant)) / 2;
-        if (n != static_cast<uint32_t>(n)) {
-            throw std::invalid_argument("states_number does not result in an integer n.");
-        }
-        return static_cast<uint32_t>(n);
+        double n = (1 + std::sqrt(1 + 8.0 * states_number)) / 2;
+        return n == static_cast<uint32_t>(n) ? static_cast<uint32_t>(n) : 0;
     }
 
 public:
     Fst(
-        const vector<string>& calFileVec, 
+        const vector<string>& calFileVec,
         string outputFileName = ""
     ) {
         calFileVec_ = calFileVec;
@@ -77,13 +52,8 @@ public:
     ~Fst() {}
 
 
-    /**
-     * @brief Get the number of populations
-     * 
-     * @return int
-     */
-    int get_number() {
-        cerr << "[" << __func__ << "::" << getTime() << "] " << "Retrieve the genome count for each subgroup ..." << endl << endl;
+    // Read the number of genomes of each file from its first data row.
+    int count_genomes() {
 
         for (const auto & calFile : calFileVec_) {
             // open file
@@ -93,7 +63,7 @@ public:
             string line;
             while (GzChunkReaderClass.read_line(line)) {
                 // Skip empty lines
-                if (line.empty() || line.find("#") != string::npos) {
+                if (line.empty() || line[0] == '#') {
                     continue;
                 }
 
@@ -103,8 +73,7 @@ public:
 
                 // Check the number of columns
                 if (lineVec.size() != 5) {
-                    cerr << "[" << __func__ << "::" << getTime() << "] " << "Error: The syntenic diversity file '"<< calFile << "' must have five columns." << endl;
-                    exit(1);
+                    throw runtime_error("'" + calFile + "' must have five columns.");
                 }
 
                 // Get the number of states
@@ -113,44 +82,34 @@ public:
                 // Calculate the number of populations
                 uint32_t n = calculateN_(states_number);
 
-                // Check if n is smaller than 0
-                if (n <= 0) {
-                    cerr << "[" << __func__ << "::" << getTime() << "] " << "Error: The number of populations in '" << calFile << "' is " << n << ", which is less than 0." << endl;
-                    exit(1);
+                if (n == 0) {
+                    throw runtime_error("'" + calFile + "': column 3 (" + lineVec[2] + ") is not a number of genome pairs n(n-1)/2.");
                 }
 
                 // Save the number of populations
                 nFileVecMap_[n].push_back(calFile);
 
                 // Print the number of populations
-                cerr << "           - The number of populations in '" << calFile << "' is " << n << endl;
+                log_stream() << "  - " << calFile << ": " << n << " genomes\n";
 
                 break;
             }
         }
-        
-        cerr << endl;
+
 
         return 0;
     }
 
 
-    /** *
-     * @brief Open file
-     * 
-     * @return 0
-     */
-    int open_file() {
+    // Open the files: the one with the most genomes is the whole group, the others are the subgroups.
+    int open_cal_files() {
         // Number of genomes and files for the total population
         auto maxElement = std::prev(nFileVecMap_.end());
         uint32_t nPopulation = maxElement->first;
         vector<string> populationFileVec = maxElement->second;
         // Check if the number of files under the current group number is greater than 1, if so, report an error
         if (populationFileVec.size() > 1) {
-            cerr << "[" << __func__ << "::" << getTime() << "] Error: " << nPopulation 
-                << " is the total number of population genomes, and there should be exactly 1 syntenic diversity file for this number, but currently there are " 
-                << populationFileVec.size() << "." << endl;
-            exit(1);
+            throw runtime_error("the whole group (" + to_string(nPopulation) + " genomes) must be given by exactly one file, but " + to_string(populationFileVec.size()) + " files have that size.");
         }
 
         // Subpopulation number and file
@@ -158,7 +117,7 @@ public:
             if (n == nPopulation) {
                 continue;
             }
-            
+
             for (auto file : fileVec) {
                 fileVec_.push_back(file);
                 numberVec_.push_back(n);
@@ -175,19 +134,12 @@ public:
     }
 
 
-    /**
-     * @brief Read line
-     * 
-     * @param syndivFileName    Syntenic diversity file name
-     * @param syndivFileReader  Syntenic diversity file reader
-     * 
-     * @return tuple<chromosome, location, syndiv>
-     */
+    // Read the next data row of a cal output: chromosome, position and diversity.
     tuple<string, uint32_t, double> read_file(string syndivFileName, std::unique_ptr<GzChunkReader>& syndivFileReader) {
         string line;
         while (syndivFileReader->read_line(line)) {
             // Skip empty lines
-            if (line.empty() || line.find("#") != string::npos) {
+            if (line.empty() || line[0] == '#') {
                 continue;
             }
 
@@ -197,8 +149,7 @@ public:
 
             // Check the number of columns
             if (lineVec.size() != 5) {
-                cerr << "[" << __func__ << "::" << getTime() << "] " << "Error: The syntenic diversity file '"<< syndivFileName << "' must have five columns." << endl;
-                exit(1);
+                throw runtime_error("'" + syndivFileName + "' must have five columns.");
             }
 
             // Location
@@ -214,28 +165,21 @@ public:
     }
 
 
-    /** *
-     * @brief Calculate Fst
-     * 
-     * @return 0
-     */
-    int cal_Fst() {
-        cerr << "[" << __func__ << "::" << getTime() << "] " << "Calculating Fst ..." << endl;
-        cerr << "[" << __func__ << "::" << getTime() << "] " << "Results will be saved to '" << outputFileName_ << "' ..." << endl;
+    // Write the diversity of each subgroup and of the whole group, and the syntenic Fst, at every position.
+    int calculate_fst() {
 
-        /* ************************************ Save result ************************************ */
+        // ------ Save result ------
         SAVE SAVEClass(outputFileName_);
 
         stringstream outStream; // Use stringstream instead of string concatenation
-        static const uint64_t CACHE_SIZE = 1024 * 1024 * 10; // Cache size is 10mb
-        outStream.str().reserve(CACHE_SIZE);
+        static const streamoff CACHE_SIZE = 1024 * 1024 * 10; // Cache size is 10mb
         outStream << "#CHROM\tPOS\t";
         for (size_t i = 0; i < fileVec_.size() - 1; i++) {
             outStream << fileVec_[i] << "\t";
         }
         outStream << "Population_SynDiv\tSyn_Fst\n";
 
-        /* ************************************ Calculate Fst ************************************ */
+        // ------ Calculate Fst ------
         uint32_t populationNum = numberVec_.size();  // The number of populations
         uint32_t nPopulation = numberVec_.back();  // Total number of populations
         vector<tuple<string, uint32_t, double> > chrLocSynDivTupVec;  // tuple<chromosome, location, syntenic diversity>
@@ -244,7 +188,7 @@ public:
 
         while (gzReaderVec_.back()->read_line(line)) {
             // Skip empty lines
-            if (line.empty() || line.find("#") != string::npos) {
+            if (line.empty() || line[0] == '#') {
                 continue;
             }
 
@@ -254,8 +198,7 @@ public:
 
             // Check the number of columns
             if (lineVec.size() != 5) {
-                cerr << "[" << __func__ << "::" << getTime() << "] " << "Error: The syntenic diversity file '"<< fileVec_.back() << "' must have five columns." << endl;
-                exit(1);
+                throw runtime_error("'" + fileVec_.back() + "' must have five columns.");
             }
 
             // Location
@@ -266,16 +209,16 @@ public:
 
             // Syntenic diversity vector
             vector<double> synDivVec(populationNum, 0.0);
-            
+
             // Subpopulation
             for (size_t i = 0; i < gzReaderVec_.size() - 1; i++) {
                 // Chromosome || Location
                 while (
-                    populationChr != get<0>(chrLocSynDivTupVec[i]) || 
+                    populationChr != get<0>(chrLocSynDivTupVec[i]) ||
                     populationLoc > get<1>(chrLocSynDivTupVec[i])
                 ) {
                     auto [subChr, subLoc, subSynDiv] = read_file(fileVec_[i], gzReaderVec_[i]);
-                    // Fix issue #8: If the file has been read, exit the current while loop
+                    // End of the file
                     if (subChr.empty()) {  // EOF
                         chrLocSynDivTupVec[i] = make_tuple("", 0u, 0.0);
                         synDivVec[i] = 0.0;
@@ -320,7 +263,7 @@ public:
                 }
             }
 
-            /* ************************************ Save result ************************************ */
+            // ------ Save result ------
             outStream << populationChr << "\t" << populationLoc << "\t";
             for (size_t i = 0; i < synDivVec.size(); i++) {
                 outStream << synDivVec[i] << "\t";
@@ -336,7 +279,7 @@ public:
             }
         }
 
-        /* ************************************ Save result ************************************ */
+        // ------ Save result ------
         if (outStream.tellp() > 0) {  // Write for the last time
             string outTxt = outStream.str();
             SAVEClass.save(outTxt);
@@ -344,10 +287,9 @@ public:
             outStream.str(string());
             outStream.clear();
         }
+        SAVEClass.close();
 
         return 0;
     }
 };
 }
-
-#endif

@@ -1,237 +1,60 @@
-// g++ -c src/coor.cpp -O3 -std=c++17
-#include <iostream>
-#include <fstream>
-#include <getopt.h>
-#include <future>
-#include <malloc.h>
 #include "../include/coor.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+#include <future>
+#include <iterator>
+#include <malloc.h>
+#include <regex>
+#include <sstream>
+#include <stdexcept>
+
+#include "../include/GzChunkReader.hpp"
 #include "../include/ThreadPool.hpp"
+#include "../include/logger.hpp"
+#include "../include/save.hpp"
+#include "../include/strip_split_join.hpp"
 
 using namespace std;
 
-// Global variable
-int thresholdLength = 1000;  // Collinear coordinates ref and qry length ratio threshold
+constexpr int thresholdLength = 1000;  // Collinear coordinates ref and qry length ratio threshold
 
-// Whether to debug code
-bool debugCoor = false;
-
-
-int main_coor(int argc, char* argv[])
+// Get the coordinates of syn on every query genome with a thread pool.
+map<string, unordered_map<string, unordered_map<uint32_t, tuple<uint32_t, uint32_t> > > > COOR::find_qry_syn_coors(
+    const vector<string>& inputFiles,
+    const vector<string>& inputTitles,
+    const map<string, vector<tuple<uint32_t, uint32_t, vector<string> > > >& synLocSampleVecMap,
+    uint32_t threads
+)
 {
-    // loc Output file
-    string synLocFileName;
-
-    // Enter a list of files and a name  show-aligns
-    vector<string> inputFiles;
-    vector<string> inputTitles;
-    // Determine whether there is titlename
-    bool haveTitles = false;
-
-    // Output file name
-    string outputFileName;
-
-    // threads number
-    int threads = 30;
-
-    //Parse command line options
-    if(argc <= 2)
-    {
-        help_coor(argv);
-        exit(1);
-    }
-
-    for(int i = 1; i < argc; i++) {
-        int parameterLength = (int)strlen(argv[i]);
-
-        if((PARAMETER_CHECK("-h", 2, parameterLength)) ||
-        (PARAMETER_CHECK("--help", 5, parameterLength))) {
-            help_coor(argv);
-            exit(1);
-        }
-    }
-
-    // do some parsing (all of these parameters require 2 strings)
-    for(int i = 1; i < argc; i++) {
-
-        int parameterLength = (int)strlen(argv[i]);
-
-        if((PARAMETER_CHECK("-s", 2, parameterLength)) || 
-        (PARAMETER_CHECK("--syn", 5, parameterLength))) {
-            if ((i+1) < argc) {
-                synLocFileName = argv[i + 1];
-                i++;
-            }
-        }
-        else if((PARAMETER_CHECK("-i", 2, parameterLength)) || 
-        (PARAMETER_CHECK("--inputs", 8, parameterLength))) {
-            if ((i+1) < argc) {
-                i = i+1;
-                string file = argv[i];
-                while (file[0] != '-' && i < argc) {
-                    inputFiles.push_back(file);
-                    i++;
-                    if (i < argc)
-                        file = argv[i];
-                }
-                i--;
-            }
-        }
-        else if((PARAMETER_CHECK("-n", 2, parameterLength)) || 
-        (PARAMETER_CHECK("--names", 7, parameterLength))) {
-            if ((i+1) < argc) {
-                haveTitles = true;
-                i = i+1;
-                string title = argv[i];
-                while (title[0] != '-' && i < argc) {
-                    inputTitles.push_back(title);
-                    i++;
-                    if (i < argc)
-                        title = argv[i];
-                }
-                i--;
-            }
-        }
-        else if(PARAMETER_CHECK("-o", 2, parameterLength) ||
-        (PARAMETER_CHECK("--output", 8, parameterLength))) {
-            if ((i+1) < argc) {
-                outputFileName = argv[i + 1];
-                i++;
-            }
-        }
-        else if(PARAMETER_CHECK("-t", 2, parameterLength) ||
-        (PARAMETER_CHECK("--threads", 9, parameterLength))) {
-            if ((i+1) < argc) {
-                threads = stoi(argv[i + 1]);
-                i++;
-            }
-        }
-        else if(PARAMETER_CHECK("--debug", 7, parameterLength)) {
-            if ((i) < argc) {
-                debugCoor = true;
-            }
-        }
-    }
-
-    if (argc <= 2 || inputFiles.size() <= 1) {
-        cerr << "[" << __func__ << "::" << getTime() << "] " << "Error: Only " << inputFiles.size() << " aligns file was specified. Nothing to extract, exiting." << endl;
-        help_coor(argv);
-        exit(1);
-    }
-    if ((haveTitles == true) && (inputFiles.size() != inputTitles.size())) {
-        cerr << "[" << __func__ << "::" << getTime() << "] " << "Error: The number of file titles (-n) does not match the number of files (-i)." << endl;
-        help_coor(argv);
-        exit(1);
-    }
-    if (synLocFileName.size() == 0) {
-        cerr << "[" << __func__ << "::" << getTime() << "] " << "Error: Missing file name (-s)." << endl;
-        help_coor(argv);
-        exit(1);
-    }
-
-
-    cerr << "[" << __func__ << "::" << getTime() << "] " << "Running ..." << endl;
-
-    
-    /* ************************************ Build Syntenic Coordinates Index ************************************ */
-    cerr << "[" << __func__ << "::" << getTime() << "] " << "Build Syntenic Coordinates Index ..." << endl;
-    map<string, vector<tuple<uint32_t, uint32_t, vector<string> > > > synLocSampleVecMap;  // map<chr, vector<tuple<refStart, refEnd, vector<sample> > > >
-    synLocSampleVecMap = COOR::build_syn_idx(
-        synLocFileName
-    );
-
-
-    /* ************************************ Find Syntenic Coordinates on query genomes ************************************ */
-    cerr << "[" << __func__ << "::" << getTime() << "] " << "Find Syntenic Coordinates on query genomes ..." << endl;
-    ThreadPool pool(threads);  // Thread pool
-
-    // Initializes the thread pool
-    pool.init();
-
-    // Save the result of multiple threads
-    vector<future<COOR::synAllStructure> > chrStartSynQryLocMapVec;
-
-    // Obtain the coordinates of collinearity on qry
-    uint32_t indexTmp = 0;  // Record the index of the sample name
-    for (auto it : inputFiles)
-    {
-        cerr << "[" << __func__ << "::" << getTime() << "] " << "get_syn_coor: " << it << endl;
-
-        string sampleName;
-        if (haveTitles)
-        {
-            sampleName = inputTitles[indexTmp];
-        }
-        
-        // string alignsFileName = it;
-        // COOR::synAllStructure chrStartSynQryLocMap;
-        // Multithreading submits and saves results
-        chrStartSynQryLocMapVec.push_back(
-            pool.submit(
-                COOR::get_syn_coor, 
-                sampleName, 
-                it, 
-                ref(synLocSampleVecMap), 
-                false
-            )
-        );
-
-        indexTmp++;  // Index stack
-    }
-
-    // Multithreaded result saving
     map<string, unordered_map<string, unordered_map<uint32_t, tuple<uint32_t, uint32_t> > > > sampleChrStartSynQryLocMap;
-    for (size_t i = 0; i < chrStartSynQryLocMapVec.size(); i++)
-    {
-        COOR::synAllStructure synAllStructureTmp = move(chrStartSynQryLocMapVec[i].get());
+    ThreadPool pool(threads);
+
+    // ------ One task per sample, collected in input order ------
+    vector<future<COOR::synAllStructure> > chrStartSynQryLocMapVec;
+    for (size_t i = 0; i < inputFiles.size(); i++) {
+        const string sampleName = inputTitles.empty() ? "" : inputTitles[i];
+        chrStartSynQryLocMapVec.push_back(pool.submit(COOR::get_syn_coor, sampleName, inputFiles[i], ref(synLocSampleVecMap), false));
+    }
+
+    uint64_t reverseSkipped = 0;
+    uint64_t chromosomeSkipped = 0;
+    for (auto& future : chrStartSynQryLocMapVec) {
+        COOR::synAllStructure synAllStructureTmp = future.get();
+        reverseSkipped += synAllStructureTmp.reverseSkipped;
+        chromosomeSkipped += synAllStructureTmp.chromosomeSkipped;
         sampleChrStartSynQryLocMap[move(synAllStructureTmp.sampleName)] = move(synAllStructureTmp.chrStartSynQryLocMap);
     }
+    if (reverseSkipped > 0) log_stream() << "  - Reverse alignments not used: " << format_count(reverseSkipped) << '\n';
+    if (chromosomeSkipped > 0) log_stream() << "  - Alignments between different chromosomes not used: " << format_count(chromosomeSkipped) << '\n';
     chrStartSynQryLocMapVec.clear();
-    vector<future<COOR::synAllStructure> >().swap(chrStartSynQryLocMapVec);
-    malloc_trim(0);	// 0 is for heap memory
+    malloc_trim(0);    // 0 is for heap memory
 
-    // Close thread pool
-    pool.shutdown();
-    
-    /* ************************************ Save The Result ************************************ */
-    cerr << "[" << __func__ << "::" << getTime() << "] " << "Results are being saved to '" << outputFileName << "'" << endl;
-    COOR::save_result(
-        synLocSampleVecMap, 
-        sampleChrStartSynQryLocMap, 
-        outputFileName
-    );
-
-    cerr << "[" << __func__ << "::" << getTime() << "] " << "Done ..." << endl;
-
-    return 0;
-}
-
-void help_coor(char* argv[])
-{
-  cerr << "usage: " << argv[0] << " " << argv[1] << " -s FILE -i FILE1 FILE2 .. FILEn [options]" << endl
-       << "retrieve syntenic coordinates on the query genome" << endl
-       << endl
-       << "required arguments:" << endl
-       << "    -s, --syn           FILE      syntenic intersection, output by 'SynDiv_c multiinter'" << endl
-       << "    -i, --inputs        FILE      list of output files of show-aligns (.aligns), one for multiple mate" << endl
-       << endl
-       << "optional arguments:" << endl
-       << "    -n, --names         STRING    list of names to describe each file in -i, one for multiple mate" << endl
-       << "    -o, --output        FILE      output coordinates to FILE [stdout]" << endl
-       << "    -t, --threads       INT       number of compute threads to use [30]" << endl
-       << "    --debug                       debug code (false by default)" << endl
-       << endl
-       << "    -h, --help                    print this help document" << endl;
+    return sampleChrStartSynQryLocMap;
 }
 
 
-
-/**
- * @brief Parse the '-- BEGIN alignment 'field
- * 
- * @param informationTmp    '+1 278 - 1703'
- * 
- * @return tuple<strand, start, end>
-*/
+// Parse '+1 278 - 1703' of a '-- BEGIN alignment' line into strand, start and end.
 tuple<string, uint32_t, uint32_t> COOR::get_alignment_loc(string informationTmp)
 {
     // Get alignment direction, start and end information
@@ -252,28 +75,15 @@ tuple<string, uint32_t, uint32_t> COOR::get_alignment_loc(string informationTmp)
 }
 
 
-/**
- * @brief Find the coordinates of collinearity on qry
- * 
- * @param synLoc        Collinear coordinates
- * @param refStart      Start of the ref
- * @param refEnd        End of ref
- * @param refSeq        ref sequence
- * @param qryStrand     qry Compare directions
- * @param qryStart      Indicates the start of qry
- * @param qryEnd        End of qry
- * @param qrySeq        qry
- * 
- * @return qrySynLoc coordinates of syn on qry, 0- Not found
-*/
+// The query coordinate of a reference position in one alignment row (0 when the row does not contain it).
 uint32_t COOR::find_qry_syn(
-    const uint32_t & synLoc, 
-    uint32_t refStart, 
-    uint32_t refEnd, 
-    const string & refSeq, 
-    const string & AliQryStrand, 
-    uint32_t qryStart, 
-    uint32_t qryEnd, 
+    const uint32_t & synLoc,
+    uint32_t refStart,
+    uint32_t refEnd,
+    const string & refSeq,
+    const string & AliQryStrand,
+    uint32_t qryStart,
+    uint32_t qryEnd,
     const string & qrySeq
 )
 {
@@ -315,7 +125,7 @@ uint32_t COOR::find_qry_syn(
                 {
                     ++qryStart;  // ref coordinate increment
                 }
-                
+
                 if (i == iIdx)  // Loop to this position and exit
                 {
                     break;  // Exit the loop when the coordinates are found
@@ -335,7 +145,7 @@ uint32_t COOR::find_qry_syn(
                         --qryEnd;
                     }
                 }
-                
+
                 if (i == iIdx)  // Loop to this position and exit
                 {
                     break;
@@ -349,42 +159,23 @@ uint32_t COOR::find_qry_syn(
 }
 
 
-/**
- * @brief Find the coordinates of collinearity on qry
- *
- * @param chrStartSynQryLocMap            synAllStructure
- * @param refChr                          Chromosome number
- * @param qrySynStartTmp                  find_qry_syn found qrySynStart
- * @param qrySynEndTmp                    find_qry_syn found qrySynEnd
- * @param refStart                        Start of the line ref
- * @param refEnd                          Terminates the ref of the alignment line
- * @param qryStart                        Start of the row qry
- * @param qryEnd                          Terminates the qry of the tape comparison row
- * @param synStart                        The ref start of the syn you are looking for
- * @param synEnd                          ref of syn currently sought terminates
- * @param qrySynStart                     Indicates the qry start of syn
- * @param qrySynEnd                       The qry of syn is terminated
- * @param whileBool                       determines if a while loop is still needed
- * @param aliRowStartNum                  The approximate number of lines in which the syn starts
- * @param aliRowEndNum                    Approximate number of lines in the alignment where syn terminates
- *
- * @return qrySynLoc coordinates of syn on qry, 0- not found
-**/
+// Record the query start and end of the current interval found in an alignment row, and move to the next interval when done.
 uint32_t COOR::syn_all_loc_push(
-    synAllStructure & chrStartSynQryLocMap, 
-    const string & refChr, 
-    const uint32_t & qrySynStartTmp, 
-    const uint32_t & qrySynEndTmp, 
-    const uint32_t & refStart, 
-    const uint32_t & refEnd, 
-    const uint32_t & qryStart, 
-    const uint32_t & qryEnd, 
-    const uint32_t & synStart, 
-    const uint32_t & synEnd, 
-    uint32_t & qrySynStart, 
-    uint32_t & qrySynEnd, 
-    bool & whileBool, 
-    int32_t & aliRowStartNum, 
+    synAllStructure & chrStartSynQryLocMap,
+    const string & refChr,
+    const uint32_t & qrySynStartTmp,
+    const uint32_t & qrySynEndTmp,
+    uint32_t blockQrySynStart,
+    const uint32_t & refStart,
+    const uint32_t & refEnd,
+    const uint32_t & qryStart,
+    const uint32_t & qryEnd,
+    const uint32_t & synStart,
+    const uint32_t & synEnd,
+    uint32_t & qrySynStart,
+    uint32_t & qrySynEnd,
+    bool & whileBool,
+    int32_t & aliRowStartNum,
     int32_t & aliRowEndNum
 )
 {
@@ -392,31 +183,36 @@ uint32_t COOR::syn_all_loc_push(
 
     if (qrySynStartTmp != 0) {
         if (qrySynStart > 0) {  // Having previously found qrySynStart, select the sequence closest to preQrySynStart
-            if (abs(static_cast<int64_t>(qrySynStart) - static_cast<int64_t>(synStart)) > abs(static_cast<int64_t>(qrySynStartTmp) - static_cast<int64_t>(synStart)))
+            if (std::abs(static_cast<int64_t>(qrySynStart) - static_cast<int64_t>(synStart)) > std::abs(static_cast<int64_t>(qrySynStartTmp) - static_cast<int64_t>(synStart)))
             {
                 qrySynStart = qrySynStartTmp;
-            } else if (debugCoor) {
-                cerr << "skip_start:" << qrySynStartTmp << endl;
+            } else if (DEBUG_ENABLED) {
+                debug_stream() << "skip_start:" << qrySynStartTmp << endl;
             }
         }
         else  // If you don't find it, assign it
         {
             qrySynStart = qrySynStartTmp;
         }
-        
+
         aliRowStartNum = aliRowEndNum;  // Reset aliRowStartNum and jump to aliRowEndNum to find the end coordinates
     }
     if (qrySynEndTmp != 0 && qrySynStart != 0)  // The beginning must be found first
     {
+        // Start and end from the same alignment block when it holds both (overlapping blocks): its coordinates belong together
+        if (blockQrySynStart != 0) {
+            qrySynStart = blockQrySynStart;
+        }
+
         if (qrySynEnd > 0)  // Having previously found qrySynEnd, select the sequence closest to preQrySynEnd
         {
-            if (abs(static_cast<int64_t>(qrySynEnd) - static_cast<int64_t>(synEnd)) > abs(static_cast<int64_t>(qrySynEndTmp) - static_cast<int64_t>(synEnd)))
+            if (std::abs(static_cast<int64_t>(qrySynEnd) - static_cast<int64_t>(synEnd)) > std::abs(static_cast<int64_t>(qrySynEndTmp) - static_cast<int64_t>(synEnd)))
             {
                 qrySynEnd = qrySynEndTmp;
             }
-            else if (debugCoor)
+            else if (DEBUG_ENABLED)
             {
-                cerr << "skip_end:" << qrySynEndTmp << endl;
+                debug_stream() << "skip_end:" << qrySynEndTmp << endl;
             }
         }
         else  // If you don't find it, assign it
@@ -424,12 +220,13 @@ uint32_t COOR::syn_all_loc_push(
             qrySynEnd = qrySynEndTmp;
         }
 
-        // If it is greater than 0, then assign a value, and if the difference multiple of the comparison length is smaller than the thresholdLength, then assign a value
-        uint32_t refSynLen = (synEnd > synStart) ? synEnd - synStart : synStart - synEnd;
-        uint32_t qrySynLen = (qrySynEnd > qrySynStart) ? qrySynEnd - qrySynStart : qrySynStart - qrySynEnd;
-        if (qrySynEnd > 0 && max(refSynLen, qrySynLen)/(float)min(refSynLen, qrySynLen) < thresholdLength) {
+        // Keep the query interval if the longer of the two lengths is less than thresholdLength times the shorter.
+        // Lengths count both ends (the intervals are inclusive): an interval inside a deletion of the query maps to one query base.
+        uint64_t refSynLen = static_cast<uint64_t>((synEnd > synStart) ? synEnd - synStart : synStart - synEnd) + 1;
+        uint64_t qrySynLen = static_cast<uint64_t>((qrySynEnd > qrySynStart) ? qrySynEnd - qrySynStart : qrySynStart - qrySynEnd) + 1;
+        if (qrySynEnd > 0 && max(refSynLen, qrySynLen) < thresholdLength * min(refSynLen, qrySynLen)) {
             chrStartSynQryLocMap.chrStartSynQryLocMap[refChr][synStart] = make_tuple(
-                min(qrySynStart, qrySynEnd), 
+                min(qrySynStart, qrySynEnd),
                 max(qrySynStart, qrySynEnd)
             );
         }
@@ -437,9 +234,9 @@ uint32_t COOR::syn_all_loc_push(
 
     // debug
     if (qrySynStartTmp != 0 || qrySynEndTmp != 0) {
-        if (debugCoor) {
-            cerr << "ref:" << refChr << "-" << refStart << "-" << refEnd << "\t" << 
-                "qry:" << qryStart << "-" << qryEnd << "\t" << 
+        if (DEBUG_ENABLED) {
+            debug_stream() << "ref:" << refChr << "-" << refStart << "-" << refEnd << "\t" <<
+                "qry:" << qryStart << "-" << qryEnd << "\t" <<
                 "refSyn:" << synStart << "-" << synEnd << "\t" <<
                 "qrySyn:" << qrySynStart << "-" << qrySynEnd << "\t" <<
                 "synOut:" << qrySynStartTmp << "-" << qrySynEndTmp << endl;
@@ -450,30 +247,16 @@ uint32_t COOR::syn_all_loc_push(
 }
 
 
-/**
- * @brief Update temporary syn coordinates
- * 
- * @param sampleName            Sample name, used to determine whether the line is to be judged
- * @param synLocSampleVecMap    map<chr, vector<tuple<refStart, refEnd, vector<sample> > > >
- * @param synChr                chromosome
- * @param synIdx                syn is indexed in the vector of the chromosome
- * @param synStart              Start position of syn
- * @param synEnd                End position of syn
- * @param qrySynStart           Start position of syn on qry
- * @param qrySynEnd             End position of syn on qry
- * @param whileBool             Determine whether to jump out of the while loop
- * 
- * @return 0
-*/
+// Move to the next interval of the chromosome that contains the sample.
 int COOR::renew_syn_loc(
-    const string& sampleName, 
-    const map<string, vector<tuple<uint32_t, uint32_t, vector<string> > > >& synLocSampleVecMap, 
-    const string& synChr, 
-    uint32_t& synIdx, 
-    uint32_t& synStart, 
-    uint32_t& synEnd, 
-    uint32_t& qrySynStart, 
-    uint32_t& qrySynEnd, 
+    const string& sampleName,
+    const map<string, vector<tuple<uint32_t, uint32_t, vector<string> > > >& synLocSampleVecMap,
+    const string& synChr,
+    uint32_t& synIdx,
+    uint32_t& synStart,
+    uint32_t& synEnd,
+    uint32_t& qrySynStart,
+    uint32_t& qrySynEnd,
     bool& whileBool
 )
 {
@@ -481,7 +264,7 @@ int COOR::renew_syn_loc(
     if (findIter != synLocSampleVecMap.end()) {  // Got it.
         auto& synLocSampleVec = findIter->second;  // vector<tuple<uint32_t, uint32_t, vector<string> > >
 
-        if (synIdx < synLocSampleVec.size()) {  // Prevention of transgression
+        if (synIdx < synLocSampleVec.size()) {
             // If the collinearity does not have a corresponding sample name, proceed to the next coordinate
             while (find(get<2>(synLocSampleVec[synIdx]).begin(), get<2>(synLocSampleVec[synIdx]).end(), sampleName) == get<2>(synLocSampleVec[synIdx]).end()) {
                 synIdx++;  // Update coordinate
@@ -497,7 +280,7 @@ int COOR::renew_syn_loc(
                     return 0;
                 }
             }
-            
+
             synStart = get<0>(synLocSampleVec[synIdx]);
             synEnd = get<1>(synLocSampleVec[synIdx]);
             synIdx++;  // Update coordinate
@@ -513,19 +296,13 @@ int COOR::renew_syn_loc(
             whileBool = false;
         }
     }
-    
+
     return 0;
 }
 
 
-/**
- * @brief The syn coordinate index common to all samples in the component
- * 
- * @param inputFileName         syn_loc output file
- * 
- * @return synLocSampleVecMap   map<chr, vector<tuple<refStart, refEnd, vector<sample> > > >
-*/
-map<string, vector<tuple<uint32_t, uint32_t, vector<string> > > > COOR::build_syn_idx(const string & inputFileName)
+// Read the intervals written by multiinter: map<chr, vector<tuple<start, end, samples> > >.
+map<string, vector<tuple<uint32_t, uint32_t, vector<string> > > > COOR::load_shared_intervals(const string & inputFileName)
 {
     // Save collinear coordinates
     map<string, vector<tuple<uint32_t, uint32_t, vector<string> > > > synLocSampleVecMap;  // map<chr, vector<tuple<refStart, refEnd, vector<sample> > > >
@@ -552,20 +329,11 @@ map<string, vector<tuple<uint32_t, uint32_t, vector<string> > > > COOR::build_sy
 }
 
 
-/**
- * @brief Get the coordinates of syn on qry
- * 
- * @param sampleName                 sample name
- * @param inputFileName              show-aligns output file
- * @param synLocSampleVecMap         map<chr, vector<tuple<refStart, refEnd, vector<sample> > > >
- * @param findRevBool                Whether to traverse the reverse alignment sequence
- * 
- * @return chrStartSynQryLocMap      synAllStructure
-*/
+// The query start and end of every interval in one sample, from its show-aligns file.
 COOR::synAllStructure COOR::get_syn_coor(
-    string sampleName, 
-    const string& inputFileName, 
-    const map<string, vector<tuple<uint32_t, uint32_t, vector<string> > > >& synLocSampleVecMap, 
+    string sampleName,
+    const string& inputFileName,
+    const map<string, vector<tuple<uint32_t, uint32_t, vector<string> > > >& synLocSampleVecMap,
     const bool& findRevBool
 )
 {
@@ -579,9 +347,9 @@ COOR::synAllStructure COOR::get_syn_coor(
         sampleName = inputFileNameVecTmp.back();
 
         std::regex reg1;
-        if (sampleName.substr(sampleName.length() - 3) == ".gz") {
+        if (sampleName.size() >= 3 && sampleName.compare(sampleName.size() - 3, 3, ".gz") == 0) {
             reg1 = std::regex(".aligns.gz");
-        } else if (sampleName.substr(sampleName.length() - 3) == ".GZ") {
+        } else if (sampleName.size() >= 3 && sampleName.compare(sampleName.size() - 3, 3, ".GZ") == 0) {
             reg1 = std::regex(".aligns.GZ");
         } else {
             reg1 = std::regex(".aligns");
@@ -599,7 +367,7 @@ COOR::synAllStructure COOR::get_syn_coor(
             chrStartSynQryLocMap.chrStartSynQryLocMap[chromosome].emplace(synStart, make_tuple(0, 0));
         }
     }
-    
+
     // Temporary syn coordinates
     string synChr = "";
     uint32_t synIdx = 0;  // Used to extract collinear coordinates
@@ -617,8 +385,6 @@ COOR::synAllStructure COOR::get_syn_coor(
     string AliQryStrand = "";
     uint32_t aliRefStart = 0;
     uint32_t aliRefEnd = 0;
-    uint32_t aliQryStart = 0;
-    uint32_t aliQryEnd = 0;
     // Boolean value (false) used to determine whether to loop the alignment
     bool aliBool = false;
     // The coordinates used to record the syn are in the line of this alignment
@@ -636,6 +402,12 @@ COOR::synAllStructure COOR::get_syn_coor(
     // Constructed temporary bool value, not used, only submitted as a parameter
     bool whileBoolTmp = true;
 
+    // The alignment block being read, and the query start of an interval found in a block
+    uint64_t blockIdx = 0;
+    uint64_t startBlockIdx = UINT64_MAX;
+    uint32_t startBlockSyn = 0;  // synStart of that interval
+    uint32_t startBlockQry = 0;
+
     // open aligns file
     GzChunkReader GzChunkReaderClass(inputFileName);
 
@@ -644,17 +416,17 @@ COOR::synAllStructure COOR::get_syn_coor(
 
     // read line
     string line;
-    
+
     while (GzChunkReaderClass.read_line(line)) {
         // Skip empty line
         if (line.empty()) {
             continue;
         }
-        
+
         if (
-            line == "\n" || 
-            line[0] == ' ' || 
-            line[0] == '=' || 
+            line == "\n" ||
+            line[0] == ' ' ||
+            line[0] == '=' ||
             line.find("--   END alignment ") != string::npos
         ) {  // ' /=/\n/END' alignment is skipped
             continue;
@@ -666,21 +438,21 @@ COOR::synAllStructure COOR::get_syn_coor(
 
                 refChr = lineVec[3];  // Temporary value of the ref chromosome
                 qryChr = lineVec[5];  // Temporary value of the qry chromosome
-                
+
                 // Collinear information update
                 synChr = refChr;
                 synIdx = 0;
                 synStart = 0;
                 synEnd = 0;
                 renew_syn_loc(
-                    sampleName, 
-                    synLocSampleVecMap, 
-                    synChr, 
-                    synIdx, 
-                    synStart, 
-                    synEnd, 
-                    qrySynStart, 
-                    qrySynEnd, 
+                    sampleName,
+                    synLocSampleVecMap,
+                    synChr,
+                    synIdx,
+                    synStart,
+                    synEnd,
+                    qrySynStart,
+                    qrySynEnd,
                     whileBoolTmp
                 );
 
@@ -716,6 +488,7 @@ COOR::synAllStructure COOR::get_syn_coor(
 
                 // Reset the index of the sequence
                 forIdx = -1;
+                blockIdx++;
 
                 // Skip this read before the coordinates are collinear.
                 if (aliRefEndTmp < synStart) {
@@ -723,13 +496,13 @@ COOR::synAllStructure COOR::get_syn_coor(
                 }
                 // Determines whether to skip the reverse complementary sequence and skip this read.
                 else if (!findRevBool && (AliRefStrandTmp == "-1" || AliQryStrandTmp == "-1")) {
-                    cerr << "[" << __func__ << "::" << getTime() << "] "
-                        << "Warning: Reverse alignment skipped -> " << synChr << " " << line << endl;
+                    chrStartSynQryLocMap.reverseSkipped++;
+                    debug_stream() << "Reverse alignment skipped: " << synChr << " " << line << '\n';
                     aliBool = false;
                 } else if (refChr != qryChr) {
                     // ref and qry have different chromosomes, skip this read.
-                    cerr << "[" << __func__ << "::" << getTime() << "] "
-                        << "Warning: Skipped alignment due to chromosomal mismatch -> " << refChr << " != " << qryChr << endl;
+                    chrStartSynQryLocMap.chromosomeSkipped++;
+                    debug_stream() << "Alignment between different chromosomes skipped: " << refChr << " != " << qryChr << '\n';
                     aliBool = false;
                 } else {
                     // Reset coordinate
@@ -737,8 +510,6 @@ COOR::synAllStructure COOR::get_syn_coor(
                     aliRefStart = aliRefStartTmp;
                     aliRefEnd = aliRefEndTmp;
                     AliQryStrand = AliQryStrandTmp;
-                    aliQryStart = aliQryStartTmp;
-                    aliQryEnd = aliQryEndTmp;
                     aliBool = true;
 
                     // Calculate the approximate line where syn is located,
@@ -787,18 +558,18 @@ COOR::synAllStructure COOR::get_syn_coor(
                         qryEnd = stoul(lineVec[0]);
                         qryStart = qryEnd - qrySeqTmp.size() + 1;
                     }
-                    
+
                     // If the colinear interval is before that interval, update the colinear coordinates, but to prevent an endless loop, so when 'synEnd==0' means that the dictionary has been traversed, skip
                     while (synEnd > 0 && synEnd < refStart) {
                         renew_syn_loc(
-                            sampleName, 
-                            synLocSampleVecMap, 
-                            synChr, 
-                            synIdx, 
-                            synStart, 
-                            synEnd, 
-                            qrySynStart, 
-                            qrySynEnd, 
+                            sampleName,
+                            synLocSampleVecMap,
+                            synChr,
+                            synIdx,
+                            synStart,
+                            synEnd,
+                            qrySynStart,
+                            qrySynEnd,
                             whileBoolTmp
                         );
 
@@ -815,68 +586,76 @@ COOR::synAllStructure COOR::get_syn_coor(
                     // Determines whether to enter the while loop
                     bool whileBool = true;
 
-                    // Find the coordinates and push them into the diagram
+                    // Record the query coordinates of the interval
                     while (
-                        ((refStart <= synStart && synStart <= refEnd) || 
+                        ((refStart <= synStart && synStart <= refEnd) ||
                         (refStart <= synEnd && synEnd <= refEnd)) &&
                         whileBool
                     ) {
                         uint32_t qrySynStartTmp = find_qry_syn(
-                            synStart, 
-                            refStart, 
-                            refEnd, 
-                            refSeq, 
-                            AliQryStrand, 
-                            qryStart, 
-                            qryEnd, 
+                            synStart,
+                            refStart,
+                            refEnd,
+                            refSeq,
+                            AliQryStrand,
+                            qryStart,
+                            qryEnd,
                             qrySeq
                         );
 
                         uint32_t qrySynEndTmp = find_qry_syn(
-                            synEnd, 
-                            refStart, 
-                            refEnd, 
-                            refSeq, 
-                            AliQryStrand, 
-                            qryStart, 
-                            qryEnd, 
+                            synEnd,
+                            refStart,
+                            refEnd,
+                            refSeq,
+                            AliQryStrand,
+                            qryStart,
+                            qryEnd,
                             qrySeq
                         );
 
+                        if (qrySynStartTmp != 0) {
+                            startBlockIdx = blockIdx;
+                            startBlockSyn = synStart;
+                            startBlockQry = qrySynStartTmp;
+                        }
+                        const uint32_t blockQrySynStart = (startBlockIdx == blockIdx && startBlockSyn == synStart) ? startBlockQry : 0;
+
                         // See if you find it. If you find it, add it to the total hash table
                         syn_all_loc_push(
-                            chrStartSynQryLocMap, 
-                            refChr, 
-                            qrySynStartTmp, 
-                            qrySynEndTmp, 
-                            refStart, 
-                            refEnd, 
-                            qryStart, 
-                            qryEnd, 
-                            synStart, 
-                            synEnd, 
-                            qrySynStart, 
-                            qrySynEnd, 
-                            whileBool, 
-                            aliRowStartNum, 
+                            chrStartSynQryLocMap,
+                            refChr,
+                            qrySynStartTmp,
+                            qrySynEndTmp,
+                            blockQrySynStart,
+                            refStart,
+                            refEnd,
+                            qryStart,
+                            qryEnd,
+                            synStart,
+                            synEnd,
+                            qrySynStart,
+                            qrySynEnd,
+                            whileBool,
+                            aliRowStartNum,
                             aliRowEndNum
                         );
 
                         // If both coordinates are found, or if synEnd has been reached, update the syn coordinates
                         if (
-                            (qrySynStart > 0 && qrySynEnd > 0) || 
-                            (refStart <= synEnd && synEnd <= refEnd) || 
+                            (qrySynStart > 0 && qrySynEnd > 0) ||
+                            (refStart <= synEnd && synEnd <= refEnd) ||
                             synEnd < refStart
                         ) {
                             renew_syn_loc(
-                                sampleName, 
-                                synLocSampleVecMap, 
-                                synChr, 
-                                synIdx, 
-                                synStart, 
-                                synEnd, 
-                                qrySynStart, 
-                                qrySynEnd, 
+                                sampleName,
+                                synLocSampleVecMap,
+                                synChr,
+                                synIdx,
+                                synStart,
+                                synEnd,
+                                qrySynStart,
+                                qrySynEnd,
                                 whileBool
                             );
                             // Check whether syn is included in the comparison. Skip the lines that do not contain SYN
@@ -897,15 +676,7 @@ COOR::synAllStructure COOR::get_syn_coor(
 }
 
 
-/**
- * @brief Save the result
- * 
- * @param synLocSampleVecMap            build_syn_idx index to build   map<chr, vector<tuple<refStart, refEnd, vector<sample> > > >
- * @param sampleChrStartSynQryLocMap    get_syn_coor Return value   map<sampleName, chrStartSynQryLocMap>   map<sampleName, map<chr, map<synStart, tuple<qrySynStart, qrySynEnd> > > >
- * @param outputFileName                Output file name
- * 
- * @return chrStartSynQryLocMap      synAllStructure
-*/
+// Write every interval, and the gaps between them, with the query coordinates of each sample (0 0: not syntenic).
 int COOR::save_result(
     const map<string, vector<tuple<uint32_t, uint32_t, vector<string> > > >& synLocSampleVecMap,
     const map<string, unordered_map<string, unordered_map<uint32_t, tuple<uint32_t, uint32_t> > > >& sampleChrStartSynQryLocMap,
@@ -914,8 +685,7 @@ int COOR::save_result(
     SAVE SAVEClass(outputFileName);
 
     stringstream outStream; // Use stringstream instead of string concatenation
-    static const uint64_t CACHE_SIZE = 1024 * 1024 * 10; // The cache size is 10mb
-    outStream.str().reserve(CACHE_SIZE);
+    static const streamoff CACHE_SIZE = 1024 * 1024 * 10; // The cache size is 10mb
 
     // save result
     for (const auto& [chromosome, locationSampleVec] : synLocSampleVecMap) {  // map<chr, vector<tuple<refStart, refEnd, vector<sample> > > >
@@ -926,7 +696,7 @@ int COOR::save_result(
             // Otherwise, check whether there is an interval
             if(preSynEnd != 0 && synStart > preSynEnd + 1) {
                 outStream << chromosome << '\t' << preSynEnd + 1 << '\t' << synStart - 1;
-                
+
                 for (const auto& it3 : sampleChrStartSynQryLocMap) {  // map<sampleName, map<chr, map<synStart, tuple<qrySynStart, qrySynEnd> > > >
                     outStream << '\t' << it3.first << '\t' << 0 << '\t' << 0;
                 }
@@ -960,6 +730,7 @@ int COOR::save_result(
         outStream.str(string());
         outStream.clear();
     }
+    SAVEClass.close();
 
     return 0;
 }

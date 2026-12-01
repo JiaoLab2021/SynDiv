@@ -1,25 +1,19 @@
-#ifndef GZCHUNKREADER_HPP
-#define GZCHUNKREADER_HPP
-
-#include <fstream>
+#pragma once
+#include <cstring>
 #include <memory>
-#include <string.h>
+#include <stdexcept>
+#include <string>
 #include <zlib.h>
-#include "get_time.hpp"
 
+// Read lines from a plain or gzip text file through a chunk buffer; the last line may lack a newline.
 class GzChunkReader {
 public:
-    explicit GzChunkReader(const std::string& file_path, const size_t chunk_size = 1024 * 1024)  // Default 1Mb cache
-        : file_path_(file_path), chunk_size_(chunk_size),
-          chunk_buffer_(new char[chunk_size_]), buffer_pos_(0), buffer_end_(0) 
+    explicit GzChunkReader(const std::string& file_path, const size_t chunk_size = 1024 * 1024)
+        : file_path_(file_path), chunk_size_(chunk_size), chunk_buffer_(new char[chunk_size_])
     {
-        // File handle is of type gzFile
         file_ = gzopen(file_path_.c_str(), "rb");
-
         if (!file_) {
-            std::cerr << "[" << __func__ << "::" << getTime() << "] "
-                << "'" << file_path_ << "': No such file or directory or possibly reached the maximum open file limit. You can set 'ulimit -n' to a larger value to continue." << std::endl;
-            exit(1);
+            throw std::runtime_error("'" + file_path_ + "': cannot open (if the file exists, raise 'ulimit -n').");
         }
     }
 
@@ -29,93 +23,48 @@ public:
         }
     }
 
-    // Disable copy constructor and copy assignment operator
     GzChunkReader(const GzChunkReader&) = delete;
     GzChunkReader& operator=(const GzChunkReader&) = delete;
 
-    // Move Constructor
-    GzChunkReader(GzChunkReader&& other) noexcept
-        : file_path_(std::move(other.file_path_)), chunk_size_(other.chunk_size_),
-          chunk_buffer_(std::move(other.chunk_buffer_)), buffer_(other.buffer_),
-          buffer_pos_(other.buffer_pos_), buffer_end_(other.buffer_end_), file_(other.file_) 
-    {
-        other.file_ = nullptr;
-    }
-
-    // Move assignment operator
-    GzChunkReader& operator=(GzChunkReader&& other) noexcept {
-        if (this != &other) {
-            if (file_) {
-                gzclose(file_);
-            }
-            file_path_ = std::move(other.file_path_);
-            chunk_size_ = other.chunk_size_;
-            chunk_buffer_ = std::move(other.chunk_buffer_);
-            buffer_ = other.buffer_;
-            buffer_pos_ = other.buffer_pos_;
-            buffer_end_ = other.buffer_end_;
-            file_ = other.file_;
-            other.file_ = nullptr;
-        }
-        return *this;
-    }
-
+    // Read the next line without its newline; false at the end of the file.
     bool read_line(std::string& line) {
         line.clear();
 
         while (true) {
-            // Fill the buffer if it's empty
-            if (buffer_pos_ == buffer_end_) {
-                if (!read_chunk()) {
-                    // If the end of the file is reached but there is no newline, return the last portion of content. Otherwise, one line will be missed.
-                    if (!line.empty()) {
-                        return true;
-                    }
-                    return false;
-                }
+            if (buffer_pos_ == buffer_end_ && !read_chunk()) {
+                return !line.empty();
             }
 
-            // Extract a line from the buffer
-            const char* line_begin = buffer_ + buffer_pos_;
+            const char* line_begin = chunk_buffer_.get() + buffer_pos_;
             const char* line_end = static_cast<const char*>(memchr(line_begin, '\n', buffer_end_ - buffer_pos_));
             if (line_end) {
                 line.append(line_begin, line_end - line_begin);
                 buffer_pos_ += static_cast<size_t>(line_end - line_begin) + 1;
                 return true;
-            } else {
-                line.append(line_begin, buffer_end_ - buffer_pos_);
-                buffer_pos_ = buffer_end_;
             }
+            line.append(line_begin, buffer_end_ - buffer_pos_);
+            buffer_pos_ = buffer_end_;
         }
-
-        return false;
     }
 
 private:
+    // Fill the buffer; false at the end of the file, throws on a damaged or truncated file.
     bool read_chunk() {
-        if (gzeof(file_)) {
-            return false;
+        const int bytes = gzread(file_, chunk_buffer_.get(), static_cast<unsigned>(chunk_size_));
+        int status = Z_OK;
+        const char* message = gzerror(file_, &status);
+        if (bytes < 0 || (status != Z_OK && status != Z_STREAM_END)) {
+            throw std::runtime_error("'" + file_path_ + "': read error (" + message + ").");
         }
-
         buffer_pos_ = 0;
-        buffer_end_ = gzread(file_, chunk_buffer_.get(), chunk_size_);
-
-        if (buffer_end_ <= 0) {
-            return false;
-        }
-
-        buffer_ = chunk_buffer_.get();
-        return true;
+        buffer_end_ = static_cast<size_t>(bytes);
+        return bytes > 0;
     }
 
-private:
     std::string file_path_;
     size_t chunk_size_;
     std::unique_ptr<char[]> chunk_buffer_;
-    char* buffer_;
-    size_t buffer_pos_;
-    size_t buffer_end_;
-    gzFile file_;  // File handle is of type gzFile
+    size_t buffer_pos_ = 0;
+    size_t buffer_end_ = 0;
+    gzFile file_ = nullptr;
 };
-
-#endif

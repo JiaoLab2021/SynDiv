@@ -15,9 +15,10 @@ Please note the following requirements before building and running the software:
 
 * `Linux` operating system
 * cmake version `3.12` or higher
-* Python version `3.6` or higher and the following packages: numpy-1.21.2, pandas-1.2.4, pysam-0.16.0.1 and psutil-4.4.2
-* C++ compiler that supports `C++17` or higher, and the `zlib` library installed (we recommend using GCC version `"7.3.0"` or newer) for building `SynDic_c`
+* Python version `3.8` or higher and the following packages: numpy, pandas and pysam
+* C++ compiler that supports `C++17` or higher, and the `zlib` library installed (we recommend using GCC version `"7.3.0"` or newer) for building `SynDiv_c`
 * `samtools ≥ 1.15`, `minimap2 ≥ 2.20`
+* `genome2SynDiv_config` only: MUMmer4 and SyRI
 
 ## Installation
 
@@ -44,13 +45,11 @@ cd SynDiv
 2. Next, compile the software and add the current directory to your system's `PATH` environment variable.
 
 ```shell
-cmake ./
-make
-chmod +x SynDiv.py SynDiv_p.py genome2SynDiv_config.py cal_Syn_Fst.py gene_Syn_Fst.py
-ln -sf SynDiv.py SynDiv
-ln -sf SynDiv_p.py SynDiv_p
-ln -sf genome2SynDiv_config.py genome2SynDiv_config
-echo 'export PATH="$PATH:'$(pwd)'"' >> ~/.bashrc
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/path/to/SynDiv
+cmake --build build -j 4
+cmake --install build
+echo 'export PATH="$PATH:/path/to/SynDiv/bin"' >> ~/.bashrc
+echo 'source /path/to/SynDiv/bin/completion/syndiv.bash' >> ~/.bashrc  # Tab completion
 source ~/.bashrc
 ```
 
@@ -66,11 +65,11 @@ conda install samtools minimap2
 4. To verify that the software has been installed correctly, perform a test run using the following steps:
 
 ```shell
+SynDiv --version
 SynDiv -h
-SynDiv_p -h
 SynDiv_c -h
-samtools
-minimap2
+samtools --version
+minimap2 --version
 # test
 cd test
 nohup /usr/bin/time -v SynDiv -r genome/refgenome.fa -c configuration.txt &>log.txt &
@@ -97,9 +96,9 @@ sample2 sample2.fa sample2.aligns sample2.syri.out
 sampleN sampleN.fa sampleN.aligns sampleN.syri.out
 ```
 
-[configuration_url]: https://github.com/JiaoLab2021/SynDiv/wiki/Configuration-file
+[configuration_url]: docs/input.md
 
-File should be separated by tabs. The code examples for generating `aligns` and `syri.out` files can be found on the [wiki][configuration_url].
+File should be separated by tabs. `genome2SynDiv_config` makes them from genomes; see [Input files][configuration_url].
 
 ### Running
 
@@ -121,12 +120,6 @@ ulimit -n 50000
 SynDiv -r refgenome.fa -c configuration.txt &
 ```
 
-**Note**
-
-[Manual-execution_url]: https://github.com/JiaoLab2021/SynDiv/wiki/Manual-execution
-
-See the [wiki][Manual-execution_url] for step-by-step manual execution of SynDiv and calucate Syn-Fst.
-
 ## Citation
 
 [SynDiv_article]: https://www.cell.com/plant-communications/fulltext/S2590-3462(24)00425-5
@@ -143,6 +136,10 @@ Please cite:
 *  Heng Li, [Minimap2: pairwise alignment for nucleotide sequences,][minimap2_article] Bioinformatics, Volume 34, Issue 18, September 2018, Pages 3094–3100
 
 *  Danecek, P., Bonfield, J. K., Liddle, J. et al. [Twelve years of SAMtools and BCFtools.][samtools_article] GigaScience, Volume 10, Issue 2, February 2021, giab008
+
+## Documentation
+
+The [SynDiv documentation](https://syndiv.readthedocs.io) explains each command, the input and output files and all options. For the syntenic Fst between groups of genomes, see [Syntenic Fst](https://syndiv.readthedocs.io/en/latest/steps.html#syntenic-fst).
 
 ## License
 

@@ -1,17 +1,17 @@
-#ifndef SYS_HPP
-#define SYS_HPP
+#pragma once
 
-#include <stdio.h>
 #include <sys/resource.h>
 #include <sys/time.h>
 
-double cputime() {
+// CPU time of this process in seconds.
+inline double cputime() {
     rusage r;
     getrusage(RUSAGE_SELF, &r);
     return r.ru_utime.tv_sec + r.ru_stime.tv_sec + 1e-6 * (r.ru_utime.tv_usec + r.ru_stime.tv_usec);
 }
 
-long peakrss() {
+// Peak resident set size of this process in bytes.
+inline long peakrss() {
     rusage r;
     getrusage(RUSAGE_SELF, &r);
 #ifdef __linux__
@@ -21,10 +21,9 @@ long peakrss() {
 #endif
 }
 
-double realtime() {
+// Wall-clock time in seconds.
+inline double realtime() {
     timeval tp;
-    gettimeofday(&tp, NULL);
+    gettimeofday(&tp, nullptr);
     return tp.tv_sec + tp.tv_usec * 1e-6;
 }
-
-#endif

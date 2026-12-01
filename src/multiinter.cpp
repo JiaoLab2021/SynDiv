@@ -1,177 +1,50 @@
-// g++ -c multiinter.cpp -o multiinter -lz -O3
 #include "../include/multiinter.hpp"
+
+#include <istream>
+#include <iterator>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+
+#include "../include/logger.hpp"
+#include "../include/strip_split_join.hpp"
 
 using namespace std;
 
-// Debug the code
-bool debugMultiinter = false;
-
-int main_multiinter(int argc, char* argv[])
+// Load the SYNAL intervals of every syri.out file.
+map<string, map<string, vector<pair<uint32_t, uint32_t> > > > MULTIINTER::load_syn_intervals(
+    const vector<string> & inputFiles,
+    const vector<string> & inputTitles
+)
 {
-    // Enter the file list and name syri.out
-    vector<string> inputFiles;
-    vector<string> inputTitles;
-
-    // Check whether there is a titlename
-    bool haveTitles = false;
-
-    // Output file name
-    string outputFileName;
-
-    //Parse command line options
-    if(argc <= 2) {
-        help_multiinter(argv);
-        exit(1);
-    }
-
-    for(int i = 1; i < argc; i++) {
-        int parameterLength = (int)strlen(argv[i]);
-
-        if((PARAMETER_CHECK("-h", 2, parameterLength)) ||
-        (PARAMETER_CHECK("--help", 5, parameterLength))) {
-            help_multiinter(argv);
-            exit(1);
-        }
-    }
-
-    // do some parsing (all of these parameters require 2 strings)
-    for(int i = 1; i < argc; i++) {
-
-        int parameterLength = (int)strlen(argv[i]);
-
-        if((PARAMETER_CHECK("-i", 2, parameterLength)) || 
-        (PARAMETER_CHECK("--inputs", 8, parameterLength))) {
-            if ((i+1) < argc) {
-                i = i+1;
-                string file = argv[i];
-                while (file[0] != '-' && i < argc) {
-                    inputFiles.push_back(file);
-                    i++;
-                    if (i < argc)
-                        file = argv[i];
-                }
-                i--;
-            }
-        }
-        else if((PARAMETER_CHECK("-n", 2, parameterLength)) || 
-        (PARAMETER_CHECK("--names", 7, parameterLength))) {
-            if ((i+1) < argc) {
-                haveTitles = true;
-                i = i+1;
-                string title = argv[i];
-                while (title[0] != '-' && i < argc) {
-                    inputTitles.push_back(title);
-                    i++;
-                    if (i < argc)
-                        title = argv[i];
-                }
-                i--;
-            }
-        }
-        else if(PARAMETER_CHECK("-o", 2, parameterLength) ||
-        (PARAMETER_CHECK("--output", 8, parameterLength))) {
-            if ((i+1) < argc) {
-                outputFileName = argv[i + 1];
-                i++;
-            }
-        }
-        else if(PARAMETER_CHECK("--debug", 7, parameterLength)) {
-            if ((i) < argc) {
-                debugMultiinter = true;
-            }
-        }
-    }
-
-    if (argc <= 2 || inputFiles.size() <= 1) {
-        cerr << "[" << __func__ << "::" << getTime() << "] " << "Error: Only " << inputFiles.size() << " syri.out file was specified. Nothing to extract, exiting." << endl;
-        help_multiinter(argv);
-        return 1;
-    }
-    if ((haveTitles == true) && (inputFiles.size() != inputTitles.size())) {
-        cerr << "[" << __func__ << "::" << getTime() << "] " << "Error: The number of file titles (-n) does not match the number of files (-i)." << endl;
-        help_multiinter(argv);
-        exit(1);
-    }
-
-    cerr << "[" << __func__ << "::" << getTime() << "] " << "Running ..." << endl;
-
-    /* ************************************ Build Syntenic Coordinates Index ************************************ */
-    cerr << "[" << __func__ << "::" << getTime() << "] " << "Build Syntenic Coordinates Index ..." << endl;
-
-    // Stores collinear information for all lines
     map<string, map<string, vector<pair<uint32_t, uint32_t> > > > chrLineSynVecMap;  // map<chromosome, map<lineName, vector<pair<refStart, refEnd>>>>
-    
-    uint32_t indexTmp = 0;  // Record the lineName index
 
-    for(auto it1 : inputFiles) {
+    for (size_t i = 0; i < inputFiles.size(); i++) {
         string lineName;
         map<string, vector<pair<uint32_t, uint32_t> > > chrSynVecMap;
-        tie(lineName, chrSynVecMap) = MULTIINTER::build_syn_index(it1);
+        tie(lineName, chrSynVecMap) = read_syn_intervals(inputFiles[i]);
 
         // Reassign inputTitles if they exist
-        if (haveTitles) {
-            lineName = inputTitles[indexTmp];
+        if (!inputTitles.empty()) {
+            lineName = inputTitles[i];
         }
-        
+
         for(auto it2 : chrSynVecMap) {
             string chromosome = it2.first;
             chrLineSynVecMap[chromosome][lineName] = it2.second;
         }
-
-        indexTmp++;  // Index overlay
     }
 
-    /* ************************************ Find intersection ************************************ */
-    cerr << "[" << __func__ << "::" << getTime() << "] " << "Find intersection ..." << endl;
-    map<string, map<uint32_t, vector<tuple<uint32_t, vector<string> > > > > outChrStartEndLineVecMap;  // map<chr, map<refStart, vector<tuple<refEnd, vector<lineName>>>>>
-    map<uint32_t, string> idxLineMap;
-    tie(outChrStartEndLineVecMap, idxLineMap) = MULTIINTER::syn_multiinter_find(
-        chrLineSynVecMap
-    );
-
-    /* ************************************ Save The Result ************************************ */
-    cerr << "[" << __func__ << "::" << getTime() << "] " << "Results are being saved to '" << outputFileName << "'" << endl;
-    MULTIINTER::save_result(
-        outChrStartEndLineVecMap, 
-        idxLineMap, 
-        outputFileName
-    );
-
-    cerr << "[" << __func__ << "::" << getTime() << "] " << "Done ..." << endl;
-    
-    return 0;
+    return chrLineSynVecMap;
 }
 
 
-void help_multiinter(char* argv[])
-{
-  cerr << "usage: " << argv[0] << " " << argv[1] << " -i FILE1 FILE2 .. FILEn [options]" << endl
-       << "identifies common intervals (SYNAL) among multiple syri.out files" << endl
-       << endl
-       << "required arguments:" << endl
-       << "    -i, --inputs        FILE      list of output files of syri (syri.out), one for multiple mate" << endl
-       << endl
-       << "optional arguments:" << endl
-       << "    -n, --names         STRING    list of names to describe each file in -i, one for multiple mate" << endl
-       << "    -o, --output        FILE      output syntenic intersection to FILE [stdout]" << endl
-       << "    --debug                       debug code (false by default)" << endl
-       << endl
-       << "    -h, --help                    print this help document" << endl;
-}
-
-
-/**
- * @brief build syn index for syri.out
- * 
- * @param inputFileName   the output of syri
- * 
- * @return pair<lineName, chrSynVecMap>        pair<lineName, map<chromosome, vector<pair<refStart, refEnd>>>>
-**/
-pair<string, map<string, vector<pair<uint32_t, uint32_t> > > > MULTIINTER::build_syn_index(
+// Read the merged SYNAL intervals of one syri.out file.
+pair<string, map<string, vector<pair<uint32_t, uint32_t> > > > MULTIINTER::read_syn_intervals(
     const string & inputFileName
 )
 {
-    // The name of the breed
+    // The sample name: the file name without .syri.out[.gz]
     string lineName = inputFileName;
 
     vector<string> inputFileNameVecTmp = split(inputFileName, "/");  // Path splitting
@@ -185,13 +58,12 @@ pair<string, map<string, vector<pair<uint32_t, uint32_t> > > > MULTIINTER::build
     } else {
         prefix = ".syri.out";
     }
-    
+
     auto iter1 = lineName.find(prefix);
     if(iter1 != string::npos) {
         lineName.replace(lineName.begin() + iter1, lineName.begin() + iter1 + prefix.size(), "");
     }
-    
-    cerr << "[" << __func__ << "::" << getTime() << "] " << "Building index: " << inputFileName << " ...\n";  // print log
+
 
     map<string, vector<pair<uint32_t, uint32_t> > > chrSynVecMap;  // map<chromosome, vector<pair<refStart, refEnd>>>
 
@@ -208,14 +80,17 @@ pair<string, map<string, vector<pair<uint32_t, uint32_t> > > > MULTIINTER::build
 
     while (GzChunkReaderClass.read_line(line))
     {
-        // Skip empty line
-        if (line.empty() || line.find("SYNAL") == string::npos) {
+        // Only SYNAL records (column 11)
+        if (line.find("SYNAL") == string::npos) {
             continue;
         }
 
         // Split
         std::istringstream iss(line);
         vector<string> lineVec(std::istream_iterator<std::string>{iss}, std::istream_iterator<std::string>());
+        if (lineVec.size() < 11 || lineVec[10] != "SYNAL") {
+            continue;
+        }
 
         string chromosome = lineVec[0];
         uint32_t refStart = stoul(lineVec[1]);
@@ -248,139 +123,83 @@ pair<string, map<string, vector<pair<uint32_t, uint32_t> > > > MULTIINTER::build
     }
 
     // Last coordinate added
-    chrSynVecMap[preChromosome].push_back(make_pair(PreRefStart, PreRefEnd));
+    if (!preChromosome.empty()) {
+        chrSynVecMap[preChromosome].push_back(make_pair(PreRefStart, PreRefEnd));
+    } else {
+        warning_stream() << "'" << inputFileName << "' has no SYNAL record.\n";
+    }
 
     return make_pair(lineName, chrSynVecMap);
 }
 
 
-/**
- * @brief Find set
- * 
- * @param chrLineSynVecMap          map<string, map<string, vector<pair<uint32_t, uint32_t> > > >, map<chromosome, map<lineName, vector<pair<refStart, refEnd>>>>
- * 
- * @return pair(outChrStartEndLineVecMap, idxLineMap)   pair(map<chr, map<refStart, vector<tuple<refEnd, vector<lineName>>>>>, store the index and name of the line)
-**/
-pair<map<string, map<uint32_t, vector<tuple<uint32_t, vector<string> > > > >, map<uint32_t, string> > MULTIINTER::syn_multiinter_find(
+// Split each chromosome into intervals with one set of syntenic samples (inclusive, no shared bases).
+pair<map<string, map<uint32_t, vector<tuple<uint32_t, vector<string> > > > >, map<uint32_t, string> > MULTIINTER::find_shared_intervals(
     const map<string, map<string, vector<pair<uint32_t, uint32_t> > > > & chrLineSynVecMap
 )
 {
-    cerr << "[" << __func__ << "::" << getTime() << "] " << "Searching ..." << endl;
-
-    // save result
     map<string, map<uint32_t, vector<tuple<uint32_t, vector<string> > > > > outChrStartEndLineVecMap;  // map<chr, map<refStart, vector<tuple<refEnd, vector<lineName>>>>>
 
-    map<uint32_t, string> idxLineMap;  // Store the index and name of the line
+    // ------ Every sample with SYNAL records, in name order: the columns of the output ------
+    set<string> roster;
+    for (const auto& [chromosome, lineSynVecMap] : chrLineSynVecMap) {
+        for (const auto& [lineName, lineSynVec] : lineSynVecMap) roster.insert(lineName);
+    }
+    map<uint32_t, string> idxLineMap;
+    for (const string& lineName : roster) idxLineMap.emplace(idxLineMap.size(), lineName);
 
-    // Ergodic chromosome
-    for(auto it1 : chrLineSynVecMap) {  // map<chromosome, map<lineName, vector<pair<refStart, refEnd>>>>
-        // it1.first -> chromosome
-        string chromosome = it1.first;
-
-        // it1.second -> map<lineName, vector<pair<refStart, refEnd>>>
-
-        uint32_t lineIdx = 0;  // lineName Index
-        
-        // All collinear lists and index information corresponding to chromosomes are extracted, and the first coordinate is assigned as the first of the syn list
-        map<string, tuple<vector<pair<uint32_t, uint32_t> >, uint32_t, pair<uint32_t, uint32_t> > > LineSynVecIdxSynMap;  // map<lineName, tuple<vector<pair<refStart, refEnd> >, index, pair<refStart, refEnd> > >
-        for(auto it2 : it1.second) {  // map<lineName, vector<pair<refStart, refEnd>>>
-            // it2.first -> lineName
-            // it2.second -> vector<pair<refStart, refEnd>>
-
-            LineSynVecIdxSynMap[it2.first] = make_tuple(it2.second, 0, it2.second[0]);
-
-            idxLineMap[lineIdx] = it2.first;  // Store line information
-            lineIdx++;  // Index plus one
+    for (const auto& [chromosome, lineSynVecMap] : chrLineSynVecMap) {  // map<chromosome, map<lineName, vector<pair<refStart, refEnd>>>>
+        // ------ The samples of this chromosome: their intervals, the index of the current one and its unused part ------
+        map<uint32_t, string> chrIdxLineMap;  // index and name of the samples on this chromosome, in the order of synVec
+        map<string, tuple<const vector<pair<uint32_t, uint32_t> >*, uint32_t, pair<uint32_t, uint32_t> > > LineSynVecIdxSynMap;
+        for (const auto& [lineName, lineSynVec] : lineSynVecMap) {
+            if (lineSynVec.empty()) continue;
+            LineSynVecIdxSynMap.emplace(lineName, make_tuple(&lineSynVec, 0, lineSynVec[0]));
+            chrIdxLineMap.emplace(chrIdxLineMap.size(), lineName);
         }
 
-
-        // To find, first construct a temporary collinear list, storing the first collinear interval of each sample
-        vector<pair<uint32_t, uint32_t> > synVec;  // Store collinear intervals, find a set
-        
-        uint32_t lineNum = idxLineMap.size();  // sample Indicates the number of samples to determine whether to terminate the loop
-        uint32_t endNum = 0;  // Used to determine whether to terminate the while loop
-
-        for(auto it1 : LineSynVecIdxSynMap) {  // map<lineName, tuple<vector<pair<refStart, refEnd> >, index, pair<refStart, refEnd> > >
-            // it1.first -> lineName
-            string lineName = it1.first;
-
-            // it1.second -> tuple<vector<pair<refStart, refEnd> >, index, pair<refStart, refEnd> >
-            synVec.push_back(get<2>(it1.second));
-
-            // If debugging code, print log
-            if (debugMultiinter) {
-                cerr << chromosome << " " << lineName << ":" << get<2>(it1.second).first << "-" << get<2>(it1.second).second << endl;
-            }
-            
-            if(get<1>(it1.second) == get<0>(it1.second).size()) {  // Check whether the loop is complete
-                endNum++;
-            }
+        vector<pair<uint32_t, uint32_t> > synVec;  // the unused part of the current interval of each sample, (0, 0) when done
+        for (const auto& [lineName, lineState] : LineSynVecIdxSynMap) {
+            synVec.push_back(get<2>(lineState));
+            debug_stream() << chromosome << " " << lineName << ":" << get<2>(lineState).first << "-" << get<2>(lineState).second << '\n';
         }
-        
-        while(endNum < lineNum) {  // End the loop when endNum == lineNum
-            endNum = 0;  // Reset count
 
-            // Find intersection
+        const uint32_t lineNum = chrIdxLineMap.size();  // the sweep ends when every sample is done
+        uint32_t endNum = 0;
+
+        // ------ Sweep: write the next interval, then move every sample past it ------
+        while (endNum < lineNum) {
+            endNum = 0;
+
             uint32_t outRefStart = 0;
             uint32_t outRefEnd = 0;
             vector<string> outLineVec;
-            tie(outRefStart, outRefEnd, outLineVec) = loc_find(
-                synVec, 
-                idxLineMap
-            );
-
-            // Print log if debugging code
-            if (debugMultiinter) {
-                cerr << chromosome << " loc:" << outRefStart << "-" << outRefEnd << endl << chromosome << " outLine:";
-
-                for (auto outLine : outLineVec) {
-                    cerr << " " << outLine;
-                }
-                cerr << endl << endl;
+            tie(outRefStart, outRefEnd, outLineVec) = loc_find(synVec, chrIdxLineMap);
+            if (DEBUG_ENABLED) {
+                debug_stream() << chromosome << " " << outRefStart << "-" << outRefEnd << " " << join(outLineVec, ",") << '\n';
             }
-
-            // Store intersection results
             outChrStartEndLineVecMap[chromosome][outRefStart].push_back(make_tuple(outRefEnd, outLineVec));
 
-            // Empty coordinates
             synVec.clear();
-            vector<pair<uint32_t, uint32_t > >().swap(synVec);
+            for (auto& [lineName, lineState] : LineSynVecIdxSynMap) {
+                const vector<pair<uint32_t, uint32_t> >& lineSynVec = *get<0>(lineState);
+                uint32_t& lineSynIdx = get<1>(lineState);
+                pair<uint32_t, uint32_t>& lineSynLoc = get<2>(lineState);
 
-            // Update collinear indexes and coordinates
-            for(auto it1 : LineSynVecIdxSynMap) {  // map<lineName, tuple<vector<pair<refStart, refEnd> >, index, pair<refStart, refEnd> > >
-                // it1.first -> lineName
-                string lineName = it1.first;
-
-                // Collinear coordinates corresponding to varieties, used to determine whether to update the coordinates
-                vector<pair<uint32_t, uint32_t> > lineSynVec = get<0>(it1.second);
-                uint32_t lineSynIdx = get<1>(it1.second);
-                pair<uint32_t, uint32_t> lineSycLocTmp = get<2>(it1.second);
-
-                // Update coordinate
-                if (lineSycLocTmp.first >= outRefEnd) {  // If this collinear interval is not used, go straight to the next variety
-                    synVec.push_back(lineSycLocTmp);  // Update the coordinates and use the coordinates of the other one
-                } else if (outRefEnd >= lineSycLocTmp.second) {  // The collinear coordinates are used up
+                if (lineSynLoc.first > outRefEnd) {  // not reached yet
+                } else if (outRefEnd >= lineSynLoc.second) {  // used up: go to the next interval
                     lineSynIdx++;
-                    if (lineSynIdx >= lineSynVec.size()) {  // Check whether the loop is complete
-                        lineSycLocTmp = make_pair(0, 0);  // Total return to zero
+                    if (lineSynIdx >= lineSynVec.size()) {
+                        lineSynLoc = make_pair(0, 0);
                         endNum++;
                     } else {
-                        lineSycLocTmp = lineSynVec[lineSynIdx];  // Collinearity points to the next coordinate
+                        lineSynLoc = lineSynVec[lineSynIdx];
                     }
-
-                    synVec.push_back(lineSycLocTmp);
-                    LineSynVecIdxSynMap[lineName] = make_tuple(lineSynVec, lineSynIdx, lineSycLocTmp);  // Update the coordinates of the hash table
-                } else {  // Collinear coordinates are used half of the time
-                    lineSycLocTmp.first = outRefEnd;
-
-                    synVec.push_back(lineSycLocTmp);  // Update coordinate
-                    LineSynVecIdxSynMap[lineName] = make_tuple(lineSynVec, lineSynIdx, lineSycLocTmp);  // Update the coordinates of the hash table
+                } else {  // partly used: the rest starts after the written interval
+                    lineSynLoc.first = outRefEnd + 1;
                 }
-
-                // If debugging code, print log
-                if (debugMultiinter) {
-                    cerr << chromosome << " " << lineName << ":" << lineSycLocTmp.first << "-" << lineSycLocTmp.second << " endNum:" << endNum << endl;
-                }
+                synVec.push_back(lineSynLoc);
+                debug_stream() << chromosome << " " << lineName << ":" << lineSynLoc.first << "-" << lineSynLoc.second << " endNum:" << endNum << '\n';
             }
         }
     }
@@ -389,23 +208,17 @@ pair<map<string, map<uint32_t, vector<tuple<uint32_t, vector<string> > > > >, ma
 }
 
 
-/**
- * @brief Find set _find
- * 
- * @param synVec      vector<pair<uint32_t, uint32_t > >, vector<pair<refStart, refEnd> >
- * 
- * @return tuple<uint32_t, uint32_t, vector<string> >  make_tuple(outStart, outEnd, lineName)
-**/
+// The next interval from the current part of each sample: its start, its end before the next change, and its samples.
 tuple<uint32_t, uint32_t, vector<string> > MULTIINTER::loc_find(
-    const vector<pair<uint32_t, uint32_t > > synVec, 
+    const vector<pair<uint32_t, uint32_t > > & synVec,
     const map<uint32_t, string> & idxLineMap
 ) {
     // Collinear interval
     uint32_t outStart = UINT32_MAX;
     uint32_t outEnd = UINT32_MAX;
 
-    vector<string> lineNameVec;  // Index of varieties corresponding to collinear intervals
-    
+    vector<string> lineNameVec;  // the samples of the interval
+
 
     for(auto it1 : synVec) {  // Find the lowest collinear coordinates, which must be in the starting coordinates
         if(it1.first == 0 && it1.second == 0) continue;  // If both are 0, the line loop is complete
@@ -416,102 +229,79 @@ tuple<uint32_t, uint32_t, vector<string> > MULTIINTER::loc_find(
     for(auto it1 : synVec) {  // Find the collinearity second smallest coordinates
         if(it1.first == 0 && it1.second == 0) continue;  // If both are 0, the line loop is complete
 
-        if (it1.first != outStart) {  // It cannot be the minimum value
-            outEnd = min(outEnd, it1.first);
+        if (it1.first != outStart) {  // A later start ends the segment just before it
+            outEnd = min(outEnd, it1.first - 1);
         }
         outEnd = min(outEnd, it1.second);
     }
 
-    if (outEnd == UINT32_MAX) {  // Prevent situations where the end is the same as the start
-        outEnd = outStart;
-    }
-    
 
     uint32_t lineIdx = 0;
-    for(auto it1 : synVec) {  // Find the minimum interval corresponding to the variety information
+    for(auto it1 : synVec) {  // the samples whose current part starts at outStart
         if(it1.first == 0 && it1.second == 0) {  // If both are 0, the line loop is complete
             lineIdx++;
             continue;
         }
 
-        if(it1.first >= outStart && it1.first < outEnd) {
+        if(it1.first == outStart) {  // the samples that cover [outStart, outEnd]
             string lineName;
             auto iter = idxLineMap.find(lineIdx);
             if(iter != idxLineMap.end()) {
                 lineName = iter->second;
             } else {
-                cerr << "[" << __func__ << "::" << getTime() << "] "
-                    << "keyError: " << lineIdx << " not in idxLineMap." << endl;
-                exit(1);
+                throw runtime_error("keyError: " + to_string(lineIdx) + " not in idxLineMap.");
             }
             lineNameVec.push_back(lineName);
         }
         lineIdx++;
     }
-    
+
     return make_tuple(outStart, outEnd, lineNameVec);
 }
 
 
-/**
- * @brief save result
- * 
- * @param outChrStartEndLineVecMap    const map<chr, map<refStart, vector<tuple<refEnd, vector<lineName> > > > >
- * @param idxLineMap                  map<index, lineName>
- * @param outputName                  Output file name
- * 
- * @return tuple<uint32_t, uint32_t, vector<string> >  make_tuple(outStart, outEnd, lineName)
-**/
+// Write the intervals: chromosome, start, end, number of samples, their names and one 0/1 column per sample.
 int MULTIINTER::save_result(
-    const map<string, map<uint32_t, vector<tuple<uint32_t, vector<string> > > > > & outChrStartEndLineVecMap, 
-    map<uint32_t, string> idxLineMap, 
+    const map<string, map<uint32_t, vector<tuple<uint32_t, vector<string> > > > > & outChrStartEndLineVecMap,
+    map<uint32_t, string> idxLineMap,
     const string & outputName
 )
 {
     SAVE SAVEClass(outputName);
 
     stringstream outStream; // Use stringstream instead of string concatenation
-    static const uint64_t CACHE_SIZE = 1024 * 1024 * 10; // The cache size is 10mb
-    outStream.str().reserve(CACHE_SIZE);
+    static const streamoff CACHE_SIZE = 1024 * 1024 * 10; // The cache size is 10mb
 
     // Add lineName to the list
     vector<string> lineNameVec;
     for(auto it : idxLineMap) {
-        lineNameVec.push_back(it.second); 
+        lineNameVec.push_back(it.second);
     }
 
     // save result
     for(auto it1 : outChrStartEndLineVecMap) {  // map<chr, map<refStart, vector<tuple<refEnd, vector<lineName> > > > >
         for(auto it2 : it1.second) {  // map<refStart, vector<tuple<refEnd, vector<lineName> > > >
             for(auto it3 : it2.second) {  // vector<tuple<refEnd, vector<lineName> > >
-                outStream << it1.first << "\t" << to_string(it2.first) << "\t" + to_string(get<0>(it3)) << "\t" << to_string(get<1>(it3).size()) << "\t";
+                const vector<string>& members = get<1>(it3);  // in name order, like lineNameVec
+                if (members.empty()) {
+                    continue;
+                }
+                outStream << it1.first << "\t" << to_string(it2.first) << "\t" + to_string(get<0>(it3)) << "\t" << to_string(members.size()) << "\t";
 
-                // Collinearity contains index of breed names
-                uint32_t idxTmp=0;
-
-                // Output (Column 5 and beyond)
+                // Output (Column 5 and beyond): the member names, then one 0/1 column per sample
                 vector<string> lineNameVecTmp;
                 vector<int> boolVecTmp;
-                for (size_t i = 0; i < lineNameVec.size(); i++) {  // vector<lineName>
-                    if(lineNameVec[i] == get<1>(it3)[idxTmp]) {  // Contains the corresponding variety
-                        lineNameVecTmp.push_back(lineNameVec[i]);
+                size_t idxTmp = 0;
+                for (const string& lineName : lineNameVec) {
+                    if (idxTmp < members.size() && lineName == members[idxTmp]) {
+                        lineNameVecTmp.push_back(lineName);
                         boolVecTmp.push_back(1);
                         idxTmp++;
                     } else {
                         boolVecTmp.push_back(0);
                     }
-
-                    // If you go to the end of the vector, jump out of the for loop
-                    if (idxTmp == get<1>(it3).size()) {
-                        break;
-                    }  
                 }
 
-                // If the result is empty, skip the site
-                if (lineNameVecTmp.size() == 0) {
-                    continue;
-                }
-                
                 outStream << join(lineNameVecTmp, ",") << "\t" + join(boolVecTmp, "\t") << "\n";
 
                 if (outStream.tellp() >= CACHE_SIZE) {  // The cache size is 10mb
@@ -532,6 +322,7 @@ int MULTIINTER::save_result(
         outStream.str(string());
         outStream.clear();
     }
-    
+    SAVEClass.close();
+
     return 0;
 }

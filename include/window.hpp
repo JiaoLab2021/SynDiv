@@ -1,31 +1,21 @@
-#ifndef WINDOW_HPP
-#define WINDOW_HPP
-#include <iostream>
-#include <fstream>
-#include <vector>
-#include <algorithm>
-#include "zlib.h"
+#pragma once
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <iterator>
 #include <map>
 #include <numeric>
+#include <sstream>
+#include <stdexcept>
+#include <string>
 #include <tuple>
-#include <string.h>
-#include <getopt.h>
-#include <cmath>
+#include <vector>
 
-#include "kseq.h"
-#include "get_time.hpp"
-#include "strip_split_join.hpp"
-#include "save.hpp"
 #include "GzChunkReader.hpp"
-#include "cal.hpp"
+#include "logger.hpp"
+#include "save.hpp"
 
 using namespace std;
-
-// define parameter checking macro
-#define PARAMETER_CHECK(param, paramLen, actualLen) ((strncmp(argv[i], param, min(actualLen, paramLen))== 0) && (actualLen == paramLen))
-
-void help_window(char* argv[]);
-int main_window(int argc, char* argv[]);
 
 namespace Window
 {
@@ -48,14 +38,14 @@ namespace Window
 
         // index of cal
         map<string, vector<double> > chrScoreVecMap_;  // map<chr, vector<score> >
-        
+
     public:
         // Window division and average score
         map<string, vector<tuple<uint32_t, uint32_t, double> > > chrWinInfoTupVecMap_;  // map<chr, vector<tuple<start, end, score> > >
 
         WINDOW(
-            const map<string, uint32_t>& refLenMap, 
-            const string& calFileName, 
+            const map<string, uint32_t>& refLenMap,
+            const string& calFileName,
             string outputFileName = "",
             uint32_t windowSize = 5000,
             uint32_t stepSize = 1000
@@ -69,59 +59,43 @@ namespace Window
         }
         ~WINDOW() {}
 
-        /**
-         * @brief Create window based on chromosome length
-         * 
-         * @return int
-        **/
-        int make_window() {
-            cerr << "[" << __func__ << "::" << getTime() << "] " << "Calculate the number of windows based on the input value ..." << endl;
-            cerr << "[" << __func__ << "::" << getTime() << "] " << "Window: " << windowSize_ << endl;
-            cerr << "[" << __func__ << "::" << getTime() << "] " << "step: " << stepSize_ << endl;
+        // Make the windows of every chromosome.
+        int build_windows() {
 
             for (const auto& [chromosome, length] : refLenMap_) {
                 // variable binding
                 auto& WinInfoTupVec = chrWinInfoTupVecMap_[chromosome];
 
-                // Step count
-                double stepsNumber = ceil(double(length)/stepSize_);
+                // Step count (64-bit, so large window and step sizes cannot wrap)
+                const uint64_t stepsNumber = (static_cast<uint64_t>(length) + stepSize_ - 1) / stepSize_;
 
                 // Make step size dictionary
-                for (int i = 0; i < stepsNumber; i++) {
-                    uint32_t stepStart = i * stepSize_ + 1;
-                    uint32_t stepEnd = stepStart + windowSize_ - 1;
-                    if (i < stepsNumber - 1) {
-                        WinInfoTupVec.push_back(make_tuple(stepStart, min(stepEnd, length), 0.0));
-                    } else {
-                        // Cannot exceed chromosome length
-                        WinInfoTupVec.push_back(make_tuple(stepStart, min(stepEnd, length), 0.0));
+                for (uint64_t i = 0; i < stepsNumber; i++) {
+                    const uint64_t stepStart = i * stepSize_ + 1;
+                    const uint64_t stepEnd = stepStart + windowSize_ - 1;
+                    // Cannot exceed chromosome length
+                    WinInfoTupVec.push_back(make_tuple(static_cast<uint32_t>(stepStart), static_cast<uint32_t>(min<uint64_t>(stepEnd, length)), 0.0));
 
-                        // The last window and the position is less than the chromosome length
-                        if (stepEnd < length) {
-                            WinInfoTupVec.push_back(make_tuple(stepEnd + 1, length, 0.0));
-                        }
+                    // The last window and the position is less than the chromosome length
+                    if (i == stepsNumber - 1 && stepEnd < length) {
+                        WinInfoTupVec.push_back(make_tuple(static_cast<uint32_t>(stepEnd + 1), length, 0.0));
                     }
                 }
             }
-            
+
             return 0;
         }
 
 
-        /**
-         * @brief Open the cal file and build the index
-         * 
-         * @return 0
-        **/
-        int cal_open()
+        // Read the syntenic diversity of every position from the cal output.
+        int load_scores()
         {
-            cerr << "[" << __func__ << "::" << getTime() << "] " << "Build index for " << calFileName_ << endl;
 
             string chromosome;
             uint32_t length = 0;
 
             // variable binding
-            vector<double>* ScoreVec;
+            vector<double>* ScoreVec = nullptr;
 
             // open file
             GzChunkReader GzChunkReaderClass(calFileName_);
@@ -129,7 +103,7 @@ namespace Window
             string line;
             while (GzChunkReaderClass.read_line(line)) {
                 // Skip empty lines
-                if (line.empty() || line.find("#") != string::npos) {
+                if (line.empty() || line[0] == '#') {
                     continue;
                 }
 
@@ -139,8 +113,7 @@ namespace Window
 
                 // Check the number of columns
                 if (lineVec.size() != 5) {
-                    cerr << "[" << __func__ << "::" << getTime() << "] " << "Error: The syntenic diversity file '"<< calFileName_ << "' must have five columns." << endl;
-                    exit(1);
+                    throw runtime_error("'" + calFileName_ + "' must have five columns.");
                 }
 
                 string chromosomeTmp = lineVec[0];  // temporary chromosome number
@@ -149,8 +122,7 @@ namespace Window
 
                 // Check if it is a number
                 if (!isdigit(scoreS[0])) {
-                    cerr << "[" << __func__ << "::" << getTime() << "] " << "Error: Detected non-numeric character '" << scoreS << "' in the fifth column of the file '" << calFileName_ << "'" << endl;
-                    exit(1);
+                    throw runtime_error("'" + calFileName_ + "': non-numeric value '" + scoreS + "' in column 5.");
                 }
 
                 if (chromosomeTmp != chromosome) {
@@ -158,32 +130,28 @@ namespace Window
 
                     // Check if the chromosome is in the reference genome
                     if (refLenMap_.find(chromosome) == refLenMap_.end()) {
-                        cerr << "[" << __func__ << "::" << getTime() << "] " << "Error: The reference genome does not contain " << chromosome << "." << endl;
-                        exit(1);
+                        throw runtime_error("the reference genome does not contain '" + chromosome + "'.");
                     }
 
                     length = refLenMap_[chromosome];
 
-                    // initialization
-                    chrScoreVecMap_[chromosomeTmp] = vector<double>(length, 0.0);
-                    ScoreVec = &chrScoreVecMap_[chromosomeTmp];
+                    // initialization (a chromosome seen again keeps its scores)
+                    ScoreVec = &chrScoreVecMap_.try_emplace(chromosome, length, 0.0).first->second;
                 }
-                
-                double score = stod(scoreS);
 
-                // Assignment
-                (*ScoreVec)[position] = score;
+                if (position < 1 || position > length) {
+                    throw runtime_error("'" + calFileName_ + "': position " + to_string(position) + " is outside " + chromosome + " (1-" + to_string(length) + ").");
+                }
+
+                // Assignment (positions are 1-based)
+                (*ScoreVec)[position - 1] = stod(scoreS);
             }
 
             return 0;
         }
 
 
-        /**
-         * @brief Calculate the average of a vector at a given index
-         * 
-         * @return 0
-        **/
+        // The mean of v[start_index..end_index] (0-based, inclusive).
         double average(const vector<double>& v, uint32_t start_index, uint32_t end_index)
         {
             auto first = v.begin() + start_index;
@@ -193,45 +161,40 @@ namespace Window
         }
 
 
-        /**
-         * @brief Calculate average
-         * 
-         * @return 0
-        **/
-        int win_count() {
-            cerr << "[" << __func__ << "::" << getTime() << "] " << "Calculate the mean score for each window ..." << endl;
+        // Compute the mean of every window.
+        int average_windows() {
 
             for (auto& [chromosome, WinInfoTupVec] : chrWinInfoTupVecMap_) {  // map<chr, vector<tuple<start, end, score> > >
+                if (WinInfoTupVec.empty()) continue;  // an empty chromosome has no windows
+
                 // Score vector map<chr, vector<score> > corresponding to the chromosome
-                const auto& ScoreVec = chrScoreVecMap_[chromosome];
+                const auto findIter = chrScoreVecMap_.find(chromosome);
+                if (findIter == chrScoreVecMap_.end()) {
+                    throw runtime_error("'" + calFileName_ + "' has no scores for " + chromosome + " of the reference genome.");
+                }
+                const auto& ScoreVec = findIter->second;
 
                 for (auto& WinInfoTup : WinInfoTupVec) {  // vector<tuple<start, end, score> >
                     get<2>(WinInfoTup) = average(ScoreVec, get<0>(WinInfoTup) - 1, get<1>(WinInfoTup) - 1);
                 }
             }
-            
+
             return 0;
         }
 
 
-        /**
-         * @brief save result
-         * 
-         * @return 0
-        **/
+        // Write the windows: chromosome, start, end and mean.
         int save_result() {
-            cerr << "[" << __func__ << "::" << getTime() << "] " << "Results are being saved to '" << outputFileName_ << "'" << endl;
 
             SAVE SAVEClass(outputFileName_);
 
             stringstream outStream; // Use stringstream instead of string concatenation
-            static const uint64_t CACHE_SIZE = 1024 * 1024 * 10; // Cache size is 10mb
-            outStream.str().reserve(CACHE_SIZE);
+            static const streamoff CACHE_SIZE = 1024 * 1024 * 10; // Cache size is 10mb
             outStream << "#CHROM\tSTART\tEND\tSyntenic_Diversity\n";
 
             for (auto& [chromosome, WinInfoTupVec] : chrWinInfoTupVecMap_) {  // map<chr, vector<tuple<start, end, score> > >
                 for (auto& WinInfoTup : WinInfoTupVec) {  // vector<tuple<start, end, score> >
-                    outStream << chromosome << "\t" << get<0>(WinInfoTup) << "\t" << get<1>(WinInfoTup) << "\t" 
+                    outStream << chromosome << "\t" << get<0>(WinInfoTup) << "\t" << get<1>(WinInfoTup) << "\t"
                             << get<2>(WinInfoTup) << "\n";
                     if (outStream.tellp() >= CACHE_SIZE) {  // Cache size is 10mb
                         string outTxt = outStream.str();
@@ -250,9 +213,8 @@ namespace Window
                     outStream.clear();
                 }
             }
+            SAVEClass.close();
             return 0;
         }
     };
 }
-
-#endif
