@@ -2,15 +2,12 @@ build/
 cmake-build*/
 .DS_Store
 .vscode/settings.json
-__pycache__/
 CMakeCache.txt
 CMakeFiles/
 Makefile
 cmake_install.cmake
 install_manifest.txt
-/SynDiv_c
 /SynDiv
-/SynDiv_p
-/genome2SynDiv_config
 /conda_build/
 docs/_build/
+/test_run/

@@ -1,5 +1,33 @@
 # Changelog
 
+## v1.2-r10 (all-C++ pipeline) (2026-12-03)
+
+### Added
+
+- One C++ program with two commands, `cal` and `window`; minimap2 and htslib are built in (`git clone --recursive`).
+- `--groups`: syntenic Fst between groups, in the same run.
+- `--ins`: diversity of inserted sequences (optional).
+- `--whole FILE`: compare regions such as centromeres as whole sequences, one row each; `--skip FILE`: leave regions out. New `Region` column.
+- `--max_pairs`: a junction is aligned to at most this many representatives; a `--whole` sequence only to its most similar so far.
+- `--resume`, the html overview `<prefix>.html`, log tables, and `syndiv` as a lower-case name.
+- minimap2 and syntenic options in `cal -H`; `--max_occ` defaults to 100, as in liftasm.
+
+### Changed
+
+- Chromosomes are matched by alignment; names need not match.
+- Synteny comes from minimap2 alignments with the SyRI method in C++; non-syntenic sequences are aligned to representatives instead of all samples.
+- One row per reference segment; results are bgzipped BED-like files with a CSI index.
+- Much faster and smaller; results differ from r9 mainly in centromeres (see the FAQ).
+
+### Removed
+
+- The Python scripts, `SynDiv_c`, the configuration file, and the dependencies on nucmer, SyRI, samtools and Python.
+
+### Fixed
+
+- Fst no longer exceeds 1, and the reference no longer affects it.
+- Chromosomes follow the reference FASTA order.
+
 ## v1.2-r9 (code structure and syntenic diversity fixes) (2026-12-01)
 
 ### Added

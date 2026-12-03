@@ -1,82 +1,36 @@
 #pragma once
 
 #include <cstdint>
-#include <ostream>
 #include <string>
 #include <vector>
 
-namespace syndiv {
-
-enum class Command { Multiinter, Coor, NoSyn, Cal, Window, Fst };
-
-struct MultiinterOptions {
-    std::vector<std::string> syri_files;
-    std::vector<std::string> names;
-    std::string output_file;
+struct WindowOpt {
+    std::string command, input, prefix = "out", output = "out.win.bed.gz";
+    int64_t win_size = 5000, win_step = 1000;
 };
 
-struct CoorOptions {
-    std::string syn_file;
-    std::vector<std::string> aligns_files;
-    std::vector<std::string> names;
-    std::string output_file;
-    uint32_t threads = 30;
+// k, w and zdrop: the preset's when -1.
+struct CalOpt {
+    std::string reference, groups, whole, skip;
+    std::vector<std::string> genomes;
+    std::string preset = "asm10";
+    int k = -1, w = -1, zdrop = -1, max_occ = 100;
+    double min_freq = 2e-4;
+    int64_t batch = 2000000000;
+    double min_iden = 0.9, whole_cov = 0.17;
+    int max_tests = 4, max_pairs = 16;
+    int64_t win_flank = 1000;
+    int threads = 10;
+    bool ins = false, resume = false, debug = false;
+    WindowOpt win;
 };
 
-struct NoSynOptions {
-    std::string coor_file;
-    std::vector<std::string> length_files;
-    std::vector<std::string> names;
-    std::string output_file;
-};
-
-struct CalOptions {
-    std::string reference_file;
-    std::string coor_file;
-    std::string no_syn_file;
-    std::string syri_config_file;
-    std::vector<std::string> aligns_files;
-    std::vector<std::string> names;
-    std::string output_file;
-    uint32_t threads = 30;
-    uint32_t buffer_mb = 1;
-    bool fast = false;
-};
-
-struct WindowOptions {
-    std::string reference_file;
-    std::string cal_file;
-    std::string output_file;
-    uint32_t window_size = 5000;
-    uint32_t step_size = 1000;
-};
-
-struct FstOptions {
-    std::vector<std::string> cal_files;
-    std::string output_file;
-};
-
-struct Config {
-    Command command = Command::Multiinter;
-    bool debug = false;
-    MultiinterOptions multiinter;
-    CoorOptions coor;
-    NoSynOptions no_syn;
-    CalOptions cal;
-    WindowOptions window;
-    FstOptions fst;
-};
-
-struct ParseResult {
-    Config config;
-    bool run = false;
+// Kind NONE: nothing to run, exit with status.
+struct Command {
+    enum Kind { NONE, CAL, WINDOW } kind = NONE;
+    CalOpt opt;
     int status = 0;
 };
 
-// Parse "SynDiv_c <command> [options]"; run is false when help was shown or the command line is wrong.
-ParseResult parse_command(int argc, char** argv);
-
-// Print the list of commands.
-void print_help(std::ostream& out, const char* executable);
-
-}
+Command parse_command(int argc, char** argv);
+std::string format_bases(int64_t n);

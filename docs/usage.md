@@ -1,49 +1,107 @@
 # Usage
 
-## Running the pipeline
-
 ```shell
-ulimit -n 50000
-SynDiv -r refgenome.fa -c configuration.txt --dir out --threads 10 --jobs 30
+SynDiv cal -r FILE -g FILE ... [options]  # compute syntenic diversity
+SynDiv window -i FILE [options]           # average a cal result in other windows
 ```
 
-SynDiv writes every step into its own directory under `--dir` (the current directory by default) and logs each step, its commands, its progress and the warnings of its `SynDiv_c` command on stderr. The results are `out/cal/SynDiv.cal.out` (per base), `out/cal/SynDiv.cal.out.ins` (insertions) and `out/SynDiv.win.out` (windows); see [Output files](output.md).
+## cal
 
-## Options
+```shell
+SynDiv cal -r ref.fa -g genomes.txt -t 16
+SynDiv cal -r ref.fa -g genomes.txt --groups groups.tsv --ins --whole cen.bed -t 16
+```
 
-Input files
-: `-r, --reference FILE`: reference FASTA.
-: `-c, --config FILE`: configuration file (see [Input files](input.md)).
+`-h` shows the common options, `-H` all of them:
 
-Alignment of the non-syntenic regions
-: `--synRatio FLOAT`: share of a region (0–1) aligned to another genome above which the pair counts as syntenic without aligning further genomes against it [0.8]. Lower is faster.
-: `--nosynRatio FLOAT`: share below which the pair counts as non-syntenic in the same way [0.05]. Higher is faster.
+```
+Usage: SynDiv cal -r FILE -g FILE ... [options]
 
-Syntenic diversity
-: `--mode normal|fast`: `fast` keeps all samples' results in memory and merges chromosomes in parallel; the results are the same [normal].
-: `--buffer INT`: read buffer per input file, in MB [1].
+Compute syntenic diversity at each reference position
 
-Windows
-: `--window INT`: window size in bp [5000].
-: `--step INT`: step between window starts in bp [1000].
+Author: Zezhen Du
+Contact: dzz0539@gmail.com or dzz0539@163.com
 
-Parallel
-: `--threads INT`: threads of `SynDiv_c` [10].
-: `--jobs INT`: region alignments (samtools and minimap2) run at the same time [30].
+Input/Output:
+  -r, --reference    FILE        reference genome (FASTA)
+  -g, --genomes      FILE ...    genomes: FASTA files, or files listing one path per line
+  --groups           FILE        sample<TAB>group per line; also compute Fst between the groups
+  --whole            FILE        BED of regions compared as whole sequences, e.g. centromeres
+  --skip             FILE        BED of regions to leave out
+  -p, --prefix       STR         prefix of the output files in 02-result/ [out]
+                                  * <prefix>.{cal,ins,win,fst}.bed.gz
+                                  * <prefix>.html
 
-Other
-: `--dir DIR`: working directory [current directory].
-: `--prefix STR`: prefix of the output file names [SynDiv].
-: `--debug`: one job and one thread, keep the temporary files and print debug messages.
+Index options:
+  -k, --kmer         INT         k-mer length of the minimizers [19]
+  -w, --window       INT         minimizer window [19]
 
-Whole numbers must be at least 1 and the two ratios between 0 and 1; SynDiv checks them, and the input files, before it starts.
+Alignment options:
+  -x, --preset       STR         minimap2 preset: asm5, asm10 or asm20 [asm10]
+  -z, --zdrop        INT         stop extending an alignment where its score drops INT below the best [200]
+  -K, --batch        NUM         minibatch size for alignment [2G]
+  --min_freq         FLOAT       ignore the most repetitive FLOAT fraction of minimizers [0.0002]
+  --max_occ          INT         ignore minimizers seen more than INT times [100]
 
-## Resources
+Diversity options:
+  --ins                          also compute the diversity of inserted sequences
+  --win_size         INT         window size in bp [5000]
+  --win_step         INT         step size in bp [1000]
 
-- Open files: `SynDiv_c cal` keeps the `.aligns` files of all later samples open in each thread, about 2 × genomes × threads files; raise the limit with `ulimit -n` before the run.
-- Memory and time grow with the number of genomes and the reference length; `--mode fast` uses more memory.
-- The results do not depend on `--threads`, `--jobs` or `--mode`.
+Syntenic options:
+  --min_iden         FLOAT       min identity of a syntenic block [0.9]
+  --whole_cov        FLOAT       min share of two --whole sequences in syntenic blocks to count as syntenic [0.17]
+  --max_tests        INT         test each base against at most INT representatives; 0: no limit [4]
+  --max_pairs        INT         representatives to align each sequence to; 0: all [16]
+  --win_flank        INT         after the first alignment, align only INT bp around the tested bases; 0 aligns whole sequences [1000]
+
+General options:
+  -t, --threads      INT         number of threads [10]
+  --resume                       reuse the files an earlier run finished
+  -d, --debug                    print debug messages
+  -h, --help                     show this help
+  -H, --advanced                 also show the advanced options
+```
+
+Notes:
+
+- `-x`: `asm5`, `asm10` and `asm20` suit about 0.1%, 1% and 5% divergence. The same options map the genomes to the reference and align the samples to each other.
+- `-K`, `-t`: lower values use less memory; the results stay the same.
+- `--whole`: for tandem repeat arrays such as centromeres, where base-by-base synteny means little. See [Whole and skipped regions](steps.md#whole-and-skipped-regions).
+- `--min_iden`: as in SyRI; used for all alignments, including the `--whole` chains.
+- `--whole_cov`: tandem arrays change fast, so even related samples share only part of them. On Arabidopsis CEN1, samples of one array type scored 0.29 to 0.88 and other pairs at most 0.10.
+- `--max_pairs`, `--max_tests`, `--win_flank`: bound the work of grouping; `0` removes each limit. See [Grouping caps](steps.md#grouping-caps).
+- Windows are `[i × step, min(i × step + size, L))`; a window is the length-weighted mean of its rows with pairs.
+
+## window
+
+```shell
+SynDiv window -i 02-result/out.cal.bed.gz --win_size 10000 --win_step 5000 -o out_10k.win.bed.gz
+```
+
+```
+Usage: SynDiv window -i FILE [options]
+
+Average syntenic diversity in sliding windows
+
+Input/Output:
+  -i, --input     FILE    <prefix>.cal.bed.gz from cal
+  -o, --output    FILE    output file [out.win.bed.gz]
+
+Diversity options:
+  --win_size      INT     window size in bp [5000]
+  --win_step      INT     step size in bp [1000]
+
+General options:
+  -h, --help              show this help
+```
+
+The values are the same as `cal` gives with the same `--win_size` and `--win_step`.
 
 ## Re-running
 
-Each step clears its own directory before it starts, so a run in the same `--dir` replaces the previous one. Use another `--dir` (or `--prefix`) to keep both.
+`cal` writes `00-fai/` (FASTA indexes), `01-paf/` (alignments) and `02-result/` in the current directory. Files are written as `.tmp` and renamed when complete.
+
+With `--resume`, it reuses the finished indexes and alignments, and the `cal` and `ins` results if the inputs and options that affect them are unchanged (`-t`, `-K` and `-d` do not count); otherwise the log says `Recomputing`. Windows and Fst are always rewritten. Use it after an interruption or to change only the windows.
+
+Use one directory per analysis.

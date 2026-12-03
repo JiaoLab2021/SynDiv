@@ -1,42 +1,35 @@
 # Input files
 
-## Reference genome
+## Reference
 
-A FASTA file, plain or gzip. Its chromosome names must be the ones used in the `.aligns` and `syri.out` files, and the query genomes must name their chromosomes the same way.
+`-r FILE`: FASTA, plain or compressed. Sequence names must be unique. The results follow its sequence order.
 
-## Configuration file
+## Genomes
 
-One line per query genome, four tab-separated columns:
-
-```
-sample1    sample1.fa    sample1.aligns    sample1.syri.out
-sample2    sample2.fa    sample2.aligns    sample2.syri.out
-```
-
-- Sample name, without `_` (SynDiv joins sample names with `_` in its file names); every name must be different and not `reference`.
-- Genome FASTA of the sample. Plain or bgzip (`bgzip`, not plain `gzip`, because samtools reads regions from it); SynDiv writes `.fai` (and `.gzi`) next to it if missing, so the directory must be writable.
-- `.aligns`: the show-aligns output of the sample against the reference, the sections of all chromosomes in one file, in the order of the reference FASTA.
-- `syri.out`: the SyRI output of the same alignment.
-
-Relative paths are relative to the directory where you start SynDiv. Empty lines and lines starting with `#` are skipped. The `.aligns` and `syri.out` files may be gzip-compressed.
-
-## Making the configuration file from genomes
-
-`genome2SynDiv_config` aligns each genome to the reference and writes the configuration file:
+`-g FILE ...`: FASTA files (plain or bgzip) or list files with one FASTA path per line. Both can be mixed and `-g` can be repeated.
 
 ```shell
-genome2SynDiv_config -r refgenome.fa -c genomes.txt -o SynDiv.config --jobs 3 --threads 10
+SynDiv cal -r ref.fa -g A.fa B.fa.gz
+SynDiv cal -r ref.fa -g genomes.txt C.fa
 ```
 
-`genomes.txt` has two columns, sample name and genome FASTA. For each sample it runs, in `nucmer_syri/`:
+- The sample name is the file name without `.gz` and `.fa`, `.fasta` or `.fna`: `B.fa.gz` is `B`. Names must be unique, without whitespace, `,` or `:`.
+- Compressed genomes must use `bgzip`, not `gzip`.
+- The FASTA indexes go to `00-fai/`, so genome directories can be read-only.
 
-```shell
-nucmer -l 40 -g 90 -c 100 -b 200 -t THREADS -p SAMPLE refgenome.fa SAMPLE.fa
-delta-filter -1 -i 90 -l 100 SAMPLE.delta > SAMPLE.filter.delta
-show-coords -THrd SAMPLE.filter.delta > SAMPLE.coords
-show-aligns -r SAMPLE.filter.delta CHR CHR > SAMPLE.CHR.aligns     # for each reference chromosome
-cat SAMPLE.*.aligns > SAMPLE.aligns                                 # in reference order
-syri -c SAMPLE.coords -d SAMPLE.filter.delta -r refgenome.fa -q SAMPLE.fa --nc 5 --all --prefix SAMPLE.
+Chromosome names need not match the reference: each reference sequence takes the sample sequence that covers most of it in the alignments. A sample is MISSING on a reference sequence, and left out of its pairs, if nothing is matched or its syntenic alignments cover less than 10% of it. `-d` prints the matches.
+
+## Groups
+
+`--groups FILE`: `sample<TAB>group` per line; at least 2 groups of 2 samples. Samples not listed count only in the whole population. Lines starting with `#` are skipped.
+
+```
+An-1	g1
+C24	g1
+Eri	g2
+Kyo	g2
 ```
 
-It needs MUMmer4 (`nucmer`, `delta-filter`, `show-coords`, `show-aligns`) and SyRI on `PATH`. `--jobs` samples run at the same time, each nucmer with `--threads` threads. A gzip reference or genome is first decompressed into `nucmer_syri/`, because nucmer cannot read gzip; the configuration file keeps the original genome paths.
+## Regions
+
+`--whole FILE` and `--skip FILE`: BED (0-based, 3+ columns). Whole regions, such as centromeres, are compared as whole sequences, one row each; skipped regions get no pairs. They may not overlap or touch. See [Whole and skipped regions](steps.md#whole-and-skipped-regions).

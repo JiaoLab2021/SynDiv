@@ -14,8 +14,9 @@
 #include <mutex>
 #include <condition_variable>
 #include <optional>
-#include <stdexcept>
 #include <cstddef>
+#include <cstdlib>
+#include "logger.hpp"
 
 template<class T>
 class BlockingQueue {
@@ -23,14 +24,12 @@ public:
     // Construct with an optional capacity; 0 means unbounded.
     explicit BlockingQueue(size_t capacity = 0)
         : capacity_(capacity) {}
-
     BlockingQueue(const BlockingQueue&)            = delete;
     BlockingQueue& operator=(const BlockingQueue&) = delete;
-
     /*-------------------------------------------------------------------
      * push(U&& value)
      * - Blocks if the queue is full (when capacity_ > 0).
-     * - Throws std::runtime_error if shutdown() has been called.
+     * - Exits with an error if shutdown() has been called.
      *------------------------------------------------------------------*/
     template<class U>
     void push(U&& value) {
@@ -40,13 +39,13 @@ public:
             return done_ || capacity_ == 0 || q_.size() < capacity_;
         });
         if (done_) {
-            throw std::runtime_error("push on stopped BlockingQueue");
+            error_stream() << "push on a stopped queue\n";
+            std::exit(1);
         }
         q_.emplace(std::forward<U>(value));
         lock.unlock();
         cv_not_empty_.notify_one();
     }
-
     /*-------------------------------------------------------------------
      * try_push(U&& value)
      * - Non-blocking; returns false if full or shutdown.
@@ -60,7 +59,6 @@ public:
         cv_not_empty_.notify_one();
         return true;
     }
-
     /*-------------------------------------------------------------------
      * pop()
      * - Blocks until an item is available or the queue is shutdown AND
@@ -81,7 +79,6 @@ public:
         cv_not_full_.notify_one();  // we consumed one slot; wake up producers
         return val;
     }
-
     /*-------------------------------------------------------------------
      * try_pop(T& out)
      * - Non-blocking; returns false if the queue is empty.
@@ -94,7 +91,6 @@ public:
         cv_not_full_.notify_one();
         return true;
     }
-
     /*-------------------------------------------------------------------
      * shutdown()
      * - Marks the queue as done; wakes all waiting producers/consumers.
@@ -107,7 +103,6 @@ public:
         cv_not_empty_.notify_all();
         cv_not_full_.notify_all();
     }
-
     /*-------------------------------------------------------------------
      * size(), empty(), capacity()
      * - Size/capacity queries (thread-safe).
@@ -116,11 +111,9 @@ public:
         std::lock_guard<std::mutex> lock(mtx_);
         return q_.size();
     }
-
     bool empty() const {
         return size() == 0;
     }
-
     size_t capacity() const {
         return capacity_;
     }

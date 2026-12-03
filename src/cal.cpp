@@ -1,1196 +1,379 @@
-#include "../include/cal.hpp"
-
 #include <algorithm>
-#include <atomic>
-#include <future>
-#include <malloc.h>
-#include <regex>
-#include <zlib.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <queue>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
-#include "../include/ThreadPool.hpp"
-#include "../include/kseq.h"
-#include "../include/logger.hpp"
-#include "../include/progress_tracker.hpp"
-#include "../include/save.hpp"
-#include "../include/strip_split_join.hpp"
+#include "ThreadPool.hpp"
+#include "cal.hpp"
+#include "group.hpp"
+#include "liftover.hpp"
+#include "logger.hpp"
+#include "region.hpp"
 
-using namespace std;
+static const int64_t MIN_JUNC = 200, MIN_INS = 101, FETCH_LEN = 1 << 20, READ_LEN = 1 << 14;
 
-namespace CALNAME {
-    KSEQ_INIT(gzFile, gzread)
-}
+struct BaseRun {
+    int64_t p0, p1;
+    int32_t st;
+};
 
-namespace {
-// The outputs of cal in the log: the main table and its ".ins" companion.
-string describe_outputs(const string & outputFileName) {
-    return outputFileName.empty() ? "to stdout" : "to '" + outputFileName + "' and '" + outputFileName + ".ins'";
-}
-}
+struct Stat {
+    int64_t syn = 0;
+    double rv = 0.0;
+    size_t n_blk = 0, n_synal = 0;
+    bool matched = false;
+};
 
-// Read the inputs of cal: the .aligns file of each sample, the insertions of no_syn and the pair files of no_syn_alignment.
-tuple<map<string, string>, unordered_map<string, unordered_map<uint32_t, unordered_map<string, tuple<uint32_t, uint32_t> > > >, map<string, map<string, string> > > CALNAME::load_cal_inputs(
-    const vector<string> & alignsTitles,
-    const vector<string> & alignsVec,
-    const string & noSynFileName,
-    const string & syriConfigFileName
-) {
-    // ------ Aligns ------
-    map<string, string> alignsMap;  // map<sampleName, alignsPath>
-
-    uint32_t indexTmp = 0;  // Index of record title
-    std::regex reg1("\\.aligns(\\.gz|\\.GZ)?$", std::regex_constants::icase);
-
-    for (const auto& alignsPathTmp : alignsVec) {
-        string alignsTitleTmp;
-
-        // If it contains title
-        if (!alignsTitles.empty()) {
-            alignsTitleTmp = alignsTitles[indexTmp];
-        } else {
-            size_t lastSlashPos = alignsPathTmp.find_last_of("/");
-            alignsTitleTmp = alignsPathTmp.substr(lastSlashPos + 1);
-            alignsTitleTmp = regex_replace(alignsTitleTmp, reg1, "");
+template <class T> struct Stream {
+    int kind, s;
+    uint64_t off = 0;
+    size_t i = 0, n = 0;
+    std::vector<T> buf = std::vector<T>(READ_LEN / sizeof(T));
+    bool next(Spool& sp, T& x) {
+        if (i == n) {
+            const uint64_t got = spool_read(sp, kind, s, off, buf.data(), buf.size() * sizeof(T));
+            off += got, i = 0, n = got / sizeof(T);
+            if (n == 0) return false;
         }
-
-        // Assignment
-        alignsMap[alignsTitleTmp] = alignsPathTmp;
-
-        indexTmp++;  // Index iteration
+        x = buf[i++];
+        return true;
     }
+};
 
-    // ------ SynDiv_c no_syn ------
-    unordered_map<string, unordered_map<uint32_t, unordered_map<string, tuple<uint32_t, uint32_t> > > > insChrStartSampleLociTupMap;  // map<chr, map<start, map<sample, tuple<start, length> > > >
-
-    // open file
-    GzChunkReader GzChunkReaderClassForSynDiv_c(noSynFileName);
-
-    // read line
-    string line;
-    while (GzChunkReaderClassForSynDiv_c.read_line(line)) {
-        // Skip empty lines
-        if (line.empty()) continue;
-
-        // split
-        std::istringstream iss(line);
-        vector<string> lineVec(std::istream_iterator<std::string>{iss}, std::istream_iterator<std::string>());
-
-        string chromosome = lineVec[0];
-        uint32_t refStart = isdigit(lineVec[1][0]) ? stoul(lineVec[1]) : 0;
-
-        if (refStart == 0) continue;
-
-        auto& sampleLociTupMap = insChrStartSampleLociTupMap[chromosome][refStart];
-
-        for (uint32_t i = 2; i < lineVec.size(); i++) {
-            vector<string> sampleNameLociVec = split(lineVec[i], ":");
-            if (sampleNameLociVec.size() < 2) continue;  // Skip
-            string& sampleName = sampleNameLociVec[0];
-            vector<string> regions = split(sampleNameLociVec[1], ";");
-
-            uint32_t minStart = UINT32_MAX;
-            uint32_t sampleLen = 0;
-
-            for (const auto& region : regions) {
-                vector<string> lociVec = split(region, "-");
-                if (lociVec.size() < 2) continue;  // Skip malformed regions
-                uint32_t qryStart = isdigit(lociVec[0][0]) ? stoul(lociVec[0]) : 0;
-                uint32_t qryEnd = isdigit(lociVec[1][0]) ? stoul(lociVec[1]) : 0;
-
-                if (qryStart < minStart) minStart = qryStart;
-                sampleLen += qryEnd - qryStart + 1;
-            }
-
-            sampleLociTupMap[sampleName] = make_tuple(minStart, sampleLen);
+// Lift sample s onto tid: its BASE runs and junctions; keep: also its SYNAL blocks.
+static Stat lift_sample(const CalOpt& opt, const Ref& ref, int tid, const std::vector<Sample>& smp, int s, Spool& sp, Query& qy, std::vector<Junc>& js, bool keep) {
+    const int64_t L = ref.seq[tid].len;
+    Stat st;
+    Handle<Fasta> fa = open_fasta(smp[s]);
+    Blocks bl;
+    st.matched = read_blocks(opt, smp[s], *fa, ref, tid, bl, qy.name, qy.len);
+    if (!st.matched) return st;
+    qy.flip = orient_blocks(bl, qy.len, st.rv);
+    const std::vector<int> synal = find_synal(bl.b);
+    st.n_blk = bl.b.size(), st.n_synal = synal.size();
+    // ------ SYN and the junctions ------
+    std::vector<std::pair<int64_t, int64_t>> syn;
+    std::vector<Junc> jt;
+    int64_t r1 = 0, q1 = 0;
+    for (size_t k = 0; k <= synal.size(); ++k) {
+        const Block* b = k < synal.size() ? &bl.b[synal[k]] : nullptr;
+        const int64_t r0 = b ? b->a0 : L, q0 = b ? b->b0 : qy.len;
+        if (q0 - q1 >= MIN_JUNC) {
+            Junc& J = jt.emplace_back();
+            J.s = s, J.q0 = q1, J.q1 = q0, J.x = std::min(r1, r0), J.y = std::max(r1, r0), J.back = r1 > r0;
         }
+        if (!b) break;
+        if (!syn.empty() && b->a0 <= syn.back().second) syn.back().second = std::max(syn.back().second, b->a1);
+        else syn.emplace_back(b->a0, b->a1);
+        r1 = b->a1, q1 = b->b1;
     }
-
-    // ------ SynDiv_p ------
-    map<string, map<string, string>> sampleSampleSyriMap;  // map<sample1, map<sample2, syriOutPath> >
-
-    // open file
-    GzChunkReader GzChunkReaderClassForSynDiv_p(syriConfigFileName);
-
-    // read line
-    line.clear();
-    while (GzChunkReaderClassForSynDiv_p.read_line(line)) {
-        // Skip empty lines
-        if (line.empty()) {
-            continue;
+    for (const auto& v : syn) st.syn += v.second - v.first;
+    if (st.syn == 0 || st.syn * 10 < L) return st;
+    qy.present = true;
+    if (keep) {
+        std::vector<Block> sb;
+        std::vector<uint32_t> so;
+        for (int k : synal) {
+            Block& b = sb.emplace_back(bl.b[k]);
+            b.op0 = static_cast<uint32_t>(so.size());
+            so.insert(so.end(), bl.ops.begin() + bl.b[k].op0, bl.ops.begin() + bl.b[k].op1);
+            b.op1 = static_cast<uint32_t>(so.size());
         }
-
-        // split
-        std::istringstream iss(line);
-        vector<string> lineVec(std::istream_iterator<std::string>{iss}, std::istream_iterator<std::string>());
-
-        // Check if listed is 3
-        if (lineVec.size() != 3) {
-            throw runtime_error("'" + syriConfigFileName + "' does not have three columns.");
+        spool_put(sp, SP_SYN, s, sb.data(), sb.size() * sizeof(Block));
+        spool_put(sp, SP_SOP, s, so.data(), so.size() * sizeof(uint32_t));
+        spool_flush(sp, SP_SYN, s), spool_flush(sp, SP_SOP, s);
+    }
+    // ------ BASE runs and the pieces lifted into junctions ------
+    const std::vector<LiftSeg> lift = build_lift(bl, synal, syn);
+    std::vector<BaseRun> run;
+    std::vector<std::pair<size_t, LiftSeg>> in;
+    for (const auto& v : syn) run.push_back({v.first, v.second, ST_SYN});
+    for (const LiftSeg& g : lift) {
+        const Ival im = lift_image(g, g.p0, g.p1);
+        const size_t j0 = std::partition_point(jt.begin(), jt.end(), [&](const Junc& x) { return x.q1 <= im.p0; }) - jt.begin();
+        size_t j1 = j0;
+        while (j1 < jt.size() && jt[j1].q0 < im.p1) ++j1;
+        int64_t p = g.p0;
+        for (size_t t = j0; t < j1; ++t) {
+            const size_t j = g.dir < 0 ? j0 + j1 - 1 - t : t;
+            const int64_t a = std::max(im.p0, jt[j].q0), b = std::min(im.p1, jt[j].q1);
+            LiftSeg x = g;
+            if (g.dir > 0) x.p0 = g.p0 + a - g.u0, x.p1 = g.p0 + b - g.u0, x.u0 = a;
+            if (g.dir < 0) x.p0 = g.p0 + g.u0 - b + 1, x.p1 = g.p0 + g.u0 - a + 1, x.u0 = b - 1;
+            if (x.p0 > p) run.push_back({p, x.p0, ST_LONE});
+            run.push_back({x.p0, x.p1, ST_ACT});
+            in.emplace_back(j, x);
+            p = x.p1;
         }
-
-        // Sample and route information
-        const string& sample1 = lineVec[0];
-        const string& sample2 = lineVec[1];
-        const string& syriPath = lineVec[2];
-
-        sampleSampleSyriMap[sample1][sample2] = syriPath;
+        if (p < g.p1) run.push_back({p, g.p1, ST_LONE});
     }
-
-    return make_tuple(alignsMap, insChrStartSampleLociTupMap, sampleSampleSyriMap);
-}
-
-
-// Parse '+1 278 - 1703' of a '-- BEGIN alignment' line into strand, start and end.
-tuple<string, uint32_t, uint32_t> CALNAME::COORTRANS::get_alignment_loc(string infoTmp) {
-    static const std::regex pat(R"(([+-])1\s+(\d+)\s*-\s*(\d+))");
-    std::smatch m;
-    if (!std::regex_search(infoTmp, m, pat) || m.size() != 4) {
-        throw runtime_error("cannot parse alignment location: \"" + infoTmp + "\".");
-    }
-    std::string strand = m[1].str();                // "+" or "-"
-    uint32_t a = (uint32_t)std::stoul(m[2].str());  // start
-    uint32_t b = (uint32_t)std::stoul(m[3].str());  // end
-    if (strand == "+") return {strand, a, b};
-    else               return {strand, b, a};
-}
-
-// Read the next line of the .aligns file: a chromosome header, an alignment block or one alignment row.
-int CALNAME::COORTRANS::next_loci() {
-    if (!endBool) {
-        // read line
-        string line;
-        if (GzChunkReaderClass_->read_line(line)) {
-            // Skip empty lines
-            if (line.empty()) {
-                return 0;
-            }
-
-            // new chromosome pair
-            if (line.find("-- Alignments between") != string::npos) {  // New aligned chromosomes    -- Alignments between chr1 and chr1
-                // split string
-                std::istringstream iss(line);
-                vector<string> lineVec(std::istream_iterator<std::string>{iss}, std::istream_iterator<std::string>());
-
-                string refChr = lineVec[3];  // Temporary value for ref chromosome
-                string qryChr = lineVec[5];  // Temporary value for qry chromosome
-
-                if (refChr != qryChr) {
-                    debug_stream() << "Alignment between different chromosomes skipped: " << refChr << " != " << qryChr << '\n';
-                    chrBool = false;  // Record chromosome does not meet regulations
-                } else {
-                    chrBool = true;  // Record chromosome compliance
-                }
-
-                // A section between different chromosomes belongs to no chromosome (its alignments are skipped)
-                const string sectionChr = (refChr == qryChr) ? refChr : "";
-                if (sectionChr != chr) {
-                    clear_alignment();  // the block and row of the previous section no longer apply
-                }
-
-                // A chromosome whose sections are not next to each other: only the first group is read (warned once per run)
-                if (!sectionChr.empty() && sectionChr != lastChr_ && seenChrs_.count(sectionChr)) {
-                    static std::atomic<bool> warned{false};
-                    if (!warned.exchange(true)) {
-                        warning_stream() << "'" << aliFileName_ << "' has " << sectionChr << " in sections that are not next to each other; only the first group of sections is used.\n";
-                    }
-                }
-
-                // alignment chromosome information update
-                chr = sectionChr;
-                if (!chr.empty()) {
-                    seenChrs_.insert(chr);
-                    lastChr_ = chr;
-                }
-            } else if (line.find("-- BEGIN alignment ") != string::npos && chrBool && findChrBool) {  // New aligned chromosomes   -- BEGIN alignment [ +1 1078 - 68996 | +1 1 - 67961 ], Chromosomes must conform to regulations
-                line = strip(line.erase(0, 21), '\n');  // Delete '-- BEGIN alignment [ ' 21 characters in total
-                line = line.erase(line.size()-2, 2);  //Delete ' ]', a total of 2 characters, located in the last two characters
-
-                vector<string> lineVec = split(line, " | ");  // split '+1 278 - 1703 | -1 2148 - 751'
-
-                // Get information about alignment direction, start and end, ref
-                tie(aliRefStrand, aliRefStart, aliRefEnd) = get_alignment_loc(
-                    lineVec[0]
-                );
-
-                // Get information about alignment direction, start and end, qry
-                tie(aliQryStrand, aliQryStart, aliQryEnd) = get_alignment_loc(
-                    lineVec[1]
-                );
-            } else if (isdigit(line[0]) != 0 && chrBool && findChrBool && aliBool) {
-                // Loop only on lines starting with a number and containing syn
-                // The chromosome must comply with the regulations, and the start and end of the comparison must comply with the regulations.
-                // ------ Ref ------
-                // split
-                std::istringstream iss(line);
-                vector<string> lineVec(std::istream_iterator<std::string>{iss}, std::istream_iterator<std::string>());
-                if (lineVec.size() < 2) {
-                    throw runtime_error("'" + aliFileName_ + "': incomplete alignment row -> " + line);
-                }
-
-                // Reset coordinates (this)
-                refSeq = lineVec[1];
-                // Calculate length without '.'
-                uint32_t refSeqLen = std::count_if(refSeq.begin(), refSeq.end(), [](char c){ return c != '.'; });
-                if (aliRefStrand == "+") {  // forward comparison
-                    refStart = stoul(lineVec[0]);
-                    refEnd = refStart + refSeqLen - 1;
-                    refLoci = refStart - 1;  // Refresh coordinates
-                } else {  // reverse comparison
-                    refEnd = stoul(lineVec[0]);
-                    refStart = refEnd - refSeqLen + 1;
-                    refLoci = refEnd + 1;  // Refresh coordinates
-                }
-
-                // ------ Qry ------
-                // Read next line
-                if (!GzChunkReaderClass_->read_line(line)) {
-                    throw runtime_error("'" + aliFileName_ + "': the file ends inside an alignment.");
-                }
-
-                // split
-                std::istringstream iss1(line);
-                vector<string> infoVecTmp(std::istream_iterator<std::string>{iss1}, std::istream_iterator<std::string>());
-                lineVec.assign(infoVecTmp.begin(), infoVecTmp.end());
-                if (lineVec.size() < 2) {
-                    throw runtime_error("'" + aliFileName_ + "': incomplete alignment row -> " + line);
-                }
-
-                // Refresh coordinates (this)
-                qrySeq = lineVec[1];
-                // Calculate length without '.'
-                uint32_t qrySeqLen = std::count_if(qrySeq.begin(), qrySeq.end(), [](char c){ return c != '.'; });
-                if (aliQryStrand == "+") {  // forward comparison
-                    qryStart = stoul(lineVec[0]);
-                    qryEnd = qryStart + qrySeqLen - 1;
-                    qryLoci = qryStart - 1;  // Refresh coordinates
-                } else {  // reverse comparison
-                    qryEnd = stoul(lineVec[0]);
-                    qryStart = qryEnd - qrySeqLen + 1;
-                    qryLoci = qryEnd + 1;  // Refresh coordinates
-                }
-
-                // ------ Refresh coordinates ------
-                idxTmp = -1;
-            }
-        } else {  // File traversal completed
-            chr.clear();
-            clear_alignment();
-            fileChrs_ = seenChrs_;  // every pass starts at the beginning of the file
-            allSeen_ = true;
-            endBool = true;  // Record whether the file has been traversed
+    std::inplace_merge(run.begin(), run.begin() + syn.size(), run.end(), [](const BaseRun& x, const BaseRun& y) { return x.p0 < y.p0; });
+    std::vector<BaseRun> base;
+    auto add = [&](int64_t p0, int64_t p1, int32_t state) {
+        if (!base.empty() && base.back().p1 == p0 && base.back().st == state) {
+            base.back().p1 = p1;
+            return;
         }
-    }
-
-    return 0;
-}
-
-// Forget the alignment block and row of the previous section.
-void CALNAME::COORTRANS::clear_alignment() {
-    aliRefStrand.clear();
-    aliRefStart = 0;
-    aliRefEnd = 0;
-    aliQryStrand.clear();
-    aliQryStart = 0;
-    aliQryEnd = 0;
-    refStart = 0;
-    refSeq.clear();
-    refEnd = 0;
-    qryStart = 0;
-    qrySeq.clear();
-    qryEnd = 0;
-    refLoci = 0;
-    idxTmp = -1;
-    qryLoci = 0;
-}
-
-// Move to the section of a chromosome; a section that lies behind is reached by reading the file again.
-void CALNAME::COORTRANS::seek_chromosome(const string & chr_) {
-    if (chr == chr_ || (allSeen_ && !fileChrs_.count(chr_))) {  // already there, or the file has no section for chr_
-        return;
-    }
-    if (seenChrs_.count(chr_)) {  // passed in this pass: start again from the beginning of the file
-        GzChunkReaderClass_ = std::make_unique<GzChunkReader>(aliFileName_, bufferSize_);
-        endBool = false;
-        chr.clear();
-        clear_alignment();
-        seenChrs_.clear();
-        lastChr_.clear();
-    }
-
-    findChrBool = false;  // skip the alignments of other chromosomes
-    while (chr != chr_ && !endBool) {
-        next_loci();
-    }
-    findChrBool = true;
-}
-
-// The query coordinate of a reference position (0: not aligned); a deletion column gives the previous query base.
-uint32_t CALNAME::COORTRANS::find_loci(
-    const string & chr_,
-    uint32_t refLoci_
-) {
-    // Move to the section of chr_ when the chromosome changes
-    if (chr_ != reqChr_) {
-        reqChr_ = chr_;
-        seek_chromosome(chr_);
-    }
-    if (endBool || chr != chr_) {
-        return 0;
-    }
-
-    // Determine whether the alignment termination is less than 'refLoci_' (only within the section of chr_)
-    while (aliRefEnd < refLoci_ && !endBool && chr == chr_) {
-        aliBool = false;  // Recording does not require align
-        next_loci();  // next line
-    }
-    aliBool = true;  // The record needs to be aligned
-    if (endBool || chr != chr_) {
-        return 0;
-    }
-
-    // The file pointer points to the desired line
-    while (refEnd < refLoci_ && !endBool && chr == chr_) {
-        next_loci();  // next line
-    }
-    if (endBool || chr != chr_) {
-        return 0;
-    }
-
-    // Find the desired row
-    if (refStart <= refLoci_ && refLoci_ <= refEnd && refLoci < refLoci_) {
-        for (size_t idx = idxTmp + 1; idx < refSeq.length(); idx++) {
-            // ref
-            if (refSeq[idx] != '.') {
-                if (aliRefStrand == "+") {  // forward
-                    refLoci++;
-                } else {  // reverse
-                    refLoci--;
-                }
-            }
-
-            // qry
-            if (qrySeq[idx] != '.') {
-                if (aliQryStrand == "+") {  // forward
-                    qryLoci++;
-                } else {  // reverse
-                    qryLoci--;
-                }
-            }
-
-            idxTmp = idx;  // refresh index
-
-            // Determine whether it is the coordinates you are looking for
-            if (refLoci == refLoci_) {
-                break;  // Break out of loop
-            }
-        }
-    } else if (refStart <= refLoci_ && refLoci_ <= refEnd && refLoci == refLoci_) {
-        return qryLoci;  // Return coordinates
-    } else {  // did not find
-        return 0;
-    }
-
-    return qryLoci;
-}
-
-
-// Load the SYNAL blocks of a *.syn.out file.
-CALNAME::SYRIOUT::SYRIOUT(const string & fileName) {
-    GzChunkReader GzChunkReaderClass(fileName);
-    string line;
-    while (GzChunkReaderClass.read_line(line)) {
-        // Skip empty lines or lines without SYNAL
-        if (line.empty() || line.find("SYNAL") == string::npos) {
-            continue;
-        }
-
-        std::istringstream iss(line);
-        vector<string> lineVec(std::istream_iterator<std::string>{iss}, std::istream_iterator<std::string>());
-        if (lineVec.size() != 12) {
-            throw runtime_error("'" + fileName + "': expected 12 columns -> " + line);
-        }
-        if (lineVec[10] != "SYNAL") {
-            continue;
-        }
-
-        uint32_t start = stoul(lineVec[1]);
-        uint32_t end = stoul(lineVec[2]);
-        if (start > end) std::swap(start, end);
-        chrBlockVecMap_[lineVec[0]].emplace_back(start, end);
-    }
-
-    // ------ Sort by start and keep the running maximum of the ends ------
-    for (auto& [chromosome, blockVec] : chrBlockVecMap_) {
-        stable_sort(blockVec.begin(), blockVec.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        auto& maxEndVec = chrMaxEndVecMap_[chromosome];
-        uint32_t maxEnd = 0;
-        for (const auto& block : blockVec) {
-            maxEnd = max(maxEnd, block.second);
-            maxEndVec.push_back(maxEnd);
-        }
-    }
-}
-
-// Find the first block (by start) that contains a position.
-int CALNAME::SYRIOUT::find_loci(
-    const string & chr_,
-    uint32_t refLoci_
-) {
-    const auto findIter = chrBlockVecMap_.find(chr_);
-    if (findIter == chrBlockVecMap_.end()) {
-        return 0;
-    }
-    const auto& blockVec = findIter->second;
-    const auto& maxEndVec = chrMaxEndVecMap_.at(chr_);
-
-    // Blocks [0, startEnd) start at or before refLoci_; the first of them that ends at or after it contains it
-    const size_t startEnd = upper_bound(blockVec.begin(), blockVec.end(), refLoci_, [](uint32_t loci, const auto& block) { return loci < block.first; }) - blockVec.begin();
-    const size_t idx = lower_bound(maxEndVec.begin(), maxEndVec.begin() + startEnd, refLoci_) - maxEndVec.begin();
-    if (idx == startEnd) {
-        return 0;
-    }
-
-    chr = chr_;
-    refStart = blockVec[idx].first;
-    refEnd = blockVec[idx].second;
-    return 1;
-}
-
-
-// Read the chromosome lengths of a FASTA, and optionally their order.
-map<string, uint32_t> CALNAME::read_fasta_lengths(
-    const string & referenceFileName,
-    vector<string> * refChrOrder
-)
-{
-
-    map<string, uint32_t> refLenMap;  // Reference Genome Length Information
-
-    // input file stream
-    gzFile gzfp = gzopen(referenceFileName.c_str(), "rb");
-
-    // open file
-    if(!gzfp) {
-        throw runtime_error("'" + referenceFileName + "': cannot open (if the file exists, raise 'ulimit -n').");
-    } else {
-        kseq_t *ks;
-        ks = kseq_init(gzfp);
-
-        int status;
-        while ((status = kseq_read(ks)) >= 0) {
-            if (refChrOrder != nullptr && refLenMap.find(ks->name.s) == refLenMap.end()) refChrOrder->push_back(ks->name.s);
-            refLenMap[ks->name.s] = ks->seq.l;
-        }
-
-        // free memory, close file
-        kseq_destroy(ks);
-        gzclose(gzfp);
-        if (status < -1) throw runtime_error("'" + referenceFileName + "': damaged FASTA.");
-    }
-
-    return refLenMap;
-}
-
-
-// ------ Calculate syntenic diversity ------
-
-// Count, for one sample, the syntenic pairs it forms with every later sample at each reference position (change points only).
-CALNAME::CALSTRUCTURE CALNAME::calculate_run(
-    const string sampleName,
-    const map<string, uint32_t> & refLenMap,
-    const vector<string> & refChrOrder,
-    const SYNCOOR & SynCoorTmp,
-    const map<string, map<string, string> > & sampleSampleSyriMap,
-    const map<string, string> & alignsMap,
-    const unordered_map<string, unordered_map<uint32_t, unordered_map<string, tuple<uint32_t, uint32_t> > > > & insChrStartSampleLociTupMap,
-    size_t bufferSize
-) {
-    // save result
-    CALSTRUCTURE CALSTRUCTURETMP;
-
-    // Sample name
-    CALSTRUCTURETMP.sampleName = sampleName;
-
-    // The number of sample
-    const uint32_t sampleNum = SynCoorTmp.sampleNameVec.size();
-
-    // ------ Find the index of sampleName ------
-    // Find the next index after sampleName
-    vector<string>::const_iterator findResult = find(SynCoorTmp.sampleNameVec.begin(), SynCoorTmp.sampleNameVec.end(), sampleName);
-    int idxTmp = distance(SynCoorTmp.sampleNameVec.begin(), findResult) + 1;
-
-    // If it is the last sample, just skip it
-    if (static_cast<uint32_t>(idxTmp) > sampleNum - 1) {
-        return CALSTRUCTURETMP;
-    }
-
-    // ------ Syntenic Coordinate ------
-    // The map of the collinear coordinate class
-    map<string, SYRIOUT> SyriOutMap;  // map<sampleName, SYRIOUT>
-
-    if (sampleName != "reference") {  // It is not necessary to compare the reference genome with others. If it is at the end, skip it
-        // Find the sample iterator
-        map<string, map<string, string> >::const_iterator findIter1 = sampleSampleSyriMap.find(sampleName);
-        if (findIter1 == sampleSampleSyriMap.end()) {  // Warn if no syri.out file for this sample is submitted
-            debug_stream() << "'" << sampleName << "' is not in --syri_outs.\n";
-        }
-
-        // Judging from the post-index sample
-        for (size_t i = idxTmp; i < sampleNum; i++) {
-            string sampleName2 = SynCoorTmp.sampleNameVec[i];
-
-            if (sampleName2 == "reference") {  // Reference genome without syri.out
-                continue;
-            }
-
-            // Due to too few coordinates or other reasons, there is no alignment result for this sample, and an empty class is constructed
-            if (findIter1 == sampleSampleSyriMap.end()) {
-                // SYRIOUT
-                SyriOutMap[sampleName2] = SYRIOUT();
-                continue;
-            }
-
-            // Find the iterator of sample2
-            map<string, string>::const_iterator findIter2 = findIter1->second.find(sampleName2);
-
-            if (findIter2 == findIter1->second.end()) {  // Warn if no syri.out file for this sample is submitted
-                debug_stream() << "The pair '" << sampleName << "' and '" << sampleName2 << "' is not in --syri_outs.\n";
-
-                // Due to too few coordinates or other reasons, there is no alignment result for this sample, and an empty class is constructed
-                SyriOutMap[sampleName2] = SYRIOUT();  // SYRIOUT
-                continue;
-            }
-            string syriOutPath = findIter2->second;
-
-            // SYRIOUT
-            SyriOutMap[sampleName2] = SYRIOUT(syriOutPath);
-        }
-    }
-
-    // ------ Coordinate transformation ------
-    // Coordinate conversion class map
-    map<string, COORTRANS> CoorTransMap;  // map<sampleName, COORTRANS>
-
-    // Judging from the post-index sample
-    for (size_t i = idxTmp - 1; i < sampleNum; i++) {
-
-        string sampleName2 = SynCoorTmp.sampleNameVec[i];
-
-        if (sampleName2 == "reference") {  // The reference genome has no .aligns
-            continue;
-        }
-
-        // Find the aligns path
-        map<string, string>::const_iterator findIter1 = alignsMap.find(sampleName2);
-        if (findIter1 == alignsMap.end()) {  // If the aligns file corresponding to the sample is not submitted, an error will be reported
-            throw runtime_error("'" + sampleName2 + "' has no --aligns file.");
-        }
-
-        // Temporary structure
-        CoorTransMap[sampleName2] = COORTRANS(findIter1->second, bufferSize);
-    }
-
-    // ------ Calculate syntenic diversity ------
-    // Every chromosome of 'coor' must be in the reference genome
-    for (const auto& [chrTmp, lociSampleLociMap] : SynCoorTmp.coorChrLociSampleLociMap) {
-        if (refLenMap.find(chrTmp) == refLenMap.end()) {
-            throw runtime_error("the reference genome does not include '" + chrTmp + "'.");
-        }
-    }
-
-    // Whether sampleName and sampleName2 are syntenic at a position where neither is in a row with the reference:
-    // both unaligned, or both aligned and the base of sampleName lies in a SYNAL block of the pair
-    auto unaligned_pair_syntenic = [&](const string & chrTmp, const string & sampleName2, uint32_t refLoci, map<uint32_t, string> & sampleSynOutMapTmp) {
-        uint32_t lociA = CoorTransMap[sampleName].find_loci(chrTmp, refLoci);  // The coordinates of the reference genome go to sampleName
-        uint32_t lociB = CoorTransMap[sampleName2].find_loci(chrTmp, refLoci);  // The coordinates of the reference genome go to sampleName2
-        const bool syntenic = (lociA == 0 && lociB == 0) || (lociA != 0 && lociB != 0 && SyriOutMap[sampleName2].find_loci(chrTmp, lociA) > 0);
-        if (syntenic && DEBUG_ENABLED) {
-            sampleSynOutMapTmp[refLoci] += sampleName2 + ":" + to_string(lociA) + "-" + to_string(lociB) + ";";
-            debug_stream() << chrTmp << " " << sampleName << " " << sampleName2 << " " << refLoci << " lociA:" << lociA << " lociB:" << lociB << " syn:true" << endl;
-        }
-        return syntenic;
+        BaseRun& r = base.emplace_back();  // zeroed padding
+        r.p0 = p0, r.p1 = p1, r.st = state;
     };
-
-    // Traverse the chromosomes in the order of the reference genome, which is the order of the .aligns sections
-    for (const string& chrTmp : refChrOrder) {
-        const uint32_t refLen = refLenMap.at(chrTmp);  // chromosome length
-        const auto coorIter = SynCoorTmp.coorChrLociSampleLociMap.find(chrTmp);
-
-        // Coordinates of insertion
-        const auto insChrIter = insChrStartSampleLociTupMap.find(chrTmp);
-        const auto* insStartSampleLociTupMap = (insChrIter != insChrStartSampleLociTupMap.end()) ? &insChrIter->second : nullptr;
-
-        // initialize dictionary
-        auto& sampleSynOutMap = CALSTRUCTURETMP.sampleSynOutMap[chrTmp];  // synteny + insertion
-        auto& refStartAveSynMap = CALSTRUCTURETMP.sampleSynOutInsMap[chrTmp];  // insertion
-        auto& sampleSynOutMapTmp =  CALSTRUCTURETMP.sampleSynOutMapTmp[chrTmp];  // debug
-
-        // record last coordinate
-        uint32_t refEndTmp = 0;
-
-        // Record the collinearity score of the last refLoci, if it is the same, it will not be stored. Reduce memory consumption
-        uint32_t preSynNum = 0;
-
-        // Score a position outside the rows (before the first row, between rows, after the last row)
-        auto count_uncovered = [&](uint32_t refLoci) {
-            uint32_t synNumTmp = 0;  // Collinearity Quantity, Temporary
-            if (sampleName != "reference") {  // the reference is syntenic with nobody outside the rows
-                for (uint32_t i = idxTmp; i < sampleNum; i++) {
-                    if (unaligned_pair_syntenic(chrTmp, SynCoorTmp.sampleNameVec[i], refLoci, sampleSynOutMapTmp)) synNumTmp++;
-                }
-            }
-            if (synNumTmp != preSynNum) {
-                sampleSynOutMap[refLoci] = synNumTmp;
-                preSynNum = synNumTmp;
-            }
-        };
-
-        // ------ Rows of 'coor' ------
-        if (coorIter != SynCoorTmp.coorChrLociSampleLociMap.end()) {
-            for(const auto& [refStart, SampleLociMap] : coorIter->second) {  // map<refStart, map<sample, tuple(start, end)> >
-                // start and end of the line
-                uint32_t refEnd = get<1>(SampleLociMap.at("reference"));
-
-                // If there is a distance from the previous coordinate
-                if (static_cast<uint32_t>(refStart) - refEndTmp > 1) {
-                    for (uint32_t refLoci = refEndTmp + 1; refLoci < static_cast<uint32_t>(refStart); refLoci++) {
-                        count_uncovered(refLoci);
-                    }
-                } else if (sampleName != "reference" && insStartSampleLociTupMap != nullptr) {  // Note: Insertions do not have corresponding coordinates on the reference genome, hence they are stored in sampleSynOutInsMap.
-                    const auto insStartIter = insStartSampleLociTupMap->find(refStart);
-                    if (insStartIter != insStartSampleLociTupMap->end()) {
-                        const auto insLociMapFindIter = insStartIter->second.find(sampleName);
-                        if (insLociMapFindIter != insStartIter->second.end()) {  // The sample is inserted at this site
-                            uint32_t sampleStart = get<0>(insLociMapFindIter->second);  // Start of the synteny gap
-                            uint32_t sampleLen = get<1>(insLociMapFindIter->second);  // Length of the synteny gap
-
-                            uint64_t synNumInsTmp = 0;  // Amount of synteny
-
-                            for (uint32_t i = idxTmp; i < sampleNum; i++) {
-                                const string& sampleName2 = SynCoorTmp.sampleNameVec[i];
-
-                                if (SyriOutMap[sampleName2].find_loci(chrTmp, sampleStart) <= 0) continue;  // If there is no synteny, skip;
-
-                                auto [sampleSynChr, sampleSynStart, sampleSynEnd] = SyriOutMap[sampleName2].get_alignment_loc();
-
-                                synNumInsTmp += sampleSynEnd - sampleSynStart + 1;  // Amount of synteny
-                            }
-
-                            // Avoid division by zero and cache the number of samples
-                            uint32_t validSampleCount = sampleNum - idxTmp;
-                            if (validSampleCount > 0) {
-                                float value = synNumInsTmp / static_cast<float>(static_cast<uint64_t>(sampleLen) * validSampleCount);
-                                refStartAveSynMap[refStart] = (value > 1.0f) ? 1.0f : value;
-                            }
-                        }
-                    }
-                }
-
-                // Calculate the score of the alignmentes area
-                for (uint32_t refLoci = refStart; refLoci < refEnd + 1; refLoci++) {
-                    uint32_t synNumTmp = 0;  // Amount of collinearity, temporary
-
-                    for (uint32_t i = idxTmp; i < sampleNum; i++) {
-                        const string& sampleName2 = SynCoorTmp.sampleNameVec[i];
-
-                        // If there are coordinates in 'coor.txt', it means collinearity, record it directly
-                        const bool synA = get<0>(SampleLociMap.at(sampleName)) > 0;
-                        const bool synB = get<0>(SampleLociMap.at(sampleName2)) > 0;
-                        if (synA && synB) {  // both syntenic
-                            synNumTmp++;  // recorded as syn
-
-                            // debug
-                            if (DEBUG_ENABLED) {
-                                sampleSynOutMapTmp[refLoci] += sampleName2 + ";";
-                                debug_stream() << chrTmp << " " << sampleName << " " << sampleName2 << " " << refLoci << " syn:true" << endl;
-                            }
-                        } else if (!synA && !synB && sampleName != "reference" && unaligned_pair_syntenic(chrTmp, sampleName2, refLoci, sampleSynOutMapTmp)) {  // no syntenic
-                            synNumTmp++;  // recorded as syn
-                        }
-                    }
-
-                    // If it is different from the previous synNum, add
-                    if (synNumTmp != preSynNum) {
-                        sampleSynOutMap[refLoci] = synNumTmp;
-                        preSynNum = synNumTmp;
-                    }
-                }
-
-                // Update coordinates
-                refEndTmp = refEnd;
-            }
-        }
-
-        // ------ The rest of the chromosome after the last row (the whole chromosome without rows) ------
-        for (uint32_t refLoci = refEndTmp + 1; refLoci <= refLen; refLoci++) {
-            count_uncovered(refLoci);
-        }
+    int64_t p = 0;
+    for (const BaseRun& r : run) {
+        if (r.p0 > p) add(p, r.p0, ST_ZERO);
+        add(r.p0, r.p1, r.st);
+        p = r.p1;
     }
-
-    return CALSTRUCTURETMP;
+    if (p < L) add(p, L, ST_ZERO);
+    spool_put(sp, SP_BASE, s, base.data(), base.size() * sizeof(BaseRun));
+    // ------ Junction records: DOM, INS, JREC ------
+    std::stable_sort(in.begin(), in.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+    std::vector<Ival> dom, img, ins;
+    std::vector<LiftSeg> seg;
+    std::string seq;
+    for (size_t j = 0, k = 0; j < jt.size(); ++j) {
+        Junc J = jt[j];
+        dom.clear(), img.clear(), ins.clear(), seg.clear();
+        for (; k < in.size() && in[k].first == j; ++k) {
+            const LiftSeg& x = in[k].second;
+            if (!dom.empty() && dom.back().p1 == x.p0) dom.back().p1 = x.p1;
+            else dom.push_back({x.p0, x.p1});
+            LiftSeg& y = seg.emplace_back();  // zeroed padding
+            y.p0 = x.p0, y.p1 = x.p1, y.u0 = x.u0, y.dir = x.dir;
+        }
+        if (opt.ins) {
+            for (const LiftSeg& x : seg) {
+                const Ival im = lift_image(x, x.p0, x.p1);
+                img.push_back({im.p0 - J.q0, im.p1 - J.q0});
+            }
+            merge_ivals(img);
+            img.push_back({J.q1 - J.q0, J.q1 - J.q0});
+            for (size_t c = 0; c < img.size(); ++c) {
+                const int64_t e = c ? img[c - 1].p1 : 0;
+                if (img[c].p0 - e >= MIN_INS) ins.push_back({e, img[c].p0});
+            }
+        }
+        if (dom.empty() && ins.empty()) continue;
+        if (!dom.empty()) J.d0 = dom.front().p0, J.d1 = dom.back().p1;
+        J.dom_n = static_cast<uint32_t>(dom.size()), J.ins_n = static_cast<uint32_t>(ins.size()), J.lift_n = static_cast<uint32_t>(seg.size());
+        J.dom_off = spool_put(sp, SP_DOM, s, dom.data(), dom.size() * sizeof(Ival));
+        J.ins_off = spool_put(sp, SP_INS, s, ins.data(), ins.size() * sizeof(Ival));
+        J.jrec_off = spool_put(sp, SP_JREC, s, seg.data(), seg.size() * sizeof(LiftSeg));
+        J.hash = 14695981039346656037ULL;
+        for (int64_t a = J.q0; a < J.q1; a += FETCH_LEN) {
+            fetch_seq(*fa, qy.name, a, std::min(a + FETCH_LEN, J.q1), qy.flip, seq);
+            for (char c : seq) J.hash = (J.hash ^ static_cast<uint8_t>(c)) * 1099511628211ULL;
+            spool_put(sp, SP_JREC, s, seq.data(), seq.size());
+        }
+        js.push_back(J);
+    }
+    for (int kind : {SP_BASE, SP_JREC, SP_DOM, SP_INS}) spool_flush(sp, kind, s);
+    return st;
 }
 
-
-// ------ Memory-saving mode ------
-
-// Add the counts of one sample to the per-base totals, and its insertion scores to theirs.
-int CALNAME::merge(
-    const CALSTRUCTURE& calOutStr,
-    const map<string, uint32_t> & refLenMap,
-    map<string, vector<uint32_t> >& chrSynNumVecMap,
-    map<string, map<uint32_t, float> > & chrLociAveSynNumInsMap
-) {
-
-    // ------ Positions on the reference ------
-    for(const auto& [chromosome, chrLen] : refLenMap) {  // map<string, length>
-        // Save the final result map<chr, vector<synNum> >
-        auto& SynNumVec = chrSynNumVecMap[chromosome];
-
-        // If it is merged for the first time, first initialize the length of SynNumVec to the length of the chromosome.
-        if (SynNumVec.empty()) {
-            SynNumVec = vector<uint32_t>(chrLen, 0);
-        }
-
-        // Iterator corresponding to chromosome
-        map<string, map<uint32_t, uint32_t> >::const_iterator iter0 = calOutStr.sampleSynOutMap.find(chromosome);
-        map<string, map<uint32_t, string> >::const_iterator iter3 = calOutStr.sampleSynOutMapTmp.find(chromosome);
-
-        // A chromosome without change points adds nothing
-        if (iter0 == calOutStr.sampleSynOutMap.end() || iter0->second.empty()) {
+std::vector<Junc> lift_samples(const CalOpt& opt, const Ref& ref, int tid, const std::vector<Sample>& smp, Spool& sp, std::vector<Query>& qry, bool keep, SeqStat& ss) {
+    const std::string& name = ref.seq[tid].name;
+    const int64_t L = ref.seq[tid].len;
+    const int n = static_cast<int>(smp.size());
+    stage_stream() << "Computing " << name << " ...\n";
+    std::vector<Stat> stat(n);
+    std::vector<std::vector<Junc>> js(n);
+    qry.assign(n, Query());
+    {
+        ThreadPool pool(opt.threads);
+        pool.parallel_for(n, [&](size_t s) { stat[s] = lift_sample(opt, ref, tid, smp, static_cast<int>(s), sp, qry[s], js[s], keep); });
+    }
+    size_t nj = 0;
+    for (const auto& v : js) nj += v.size();
+    if (nj > INT32_MAX) {
+        error_stream() << name << ": " << format_count(nj) << " junctions; at most " << format_count(INT32_MAX) << " per reference sequence are supported\n";
+        std::exit(1);
+    }
+    std::vector<Junc> jn;
+    jn.reserve(nj);
+    int n_present = 0, n_flip = 0;
+    double lo = 1.0, hi = 0.0;
+    std::vector<std::vector<std::string>> rows;
+    for (int s = 0; s < n; ++s) {
+        const Stat& st = stat[s];
+        const size_t n_junc = js[s].size();
+        jn.insert(jn.end(), js[s].begin(), js[s].end());
+        std::vector<Junc>().swap(js[s]);
+        n_present += qry[s].present;
+        if (!st.matched) {
+            rows.push_back({smp[s].name, "-", "-", "-", "-", "-", "-", "-", "MISSING"});
             continue;
         }
-
-        // Temporary iterator that records the scores of the current and next positions
-        map<uint32_t, uint32_t>::const_iterator iter1 = iter0->second.begin();
-        map<uint32_t, uint32_t>::const_iterator iter2 = std::next(iter1);
-
-        // Record the synNum of the previous node
-        uint32_t preSynNumTmp = 0;
-
-        // Circular chromosome length, each position added separately
-        for (uint32_t refLoci = 1; refLoci < chrLen + 1; refLoci++) {
-            // Determine whether the current position points to the first iterator
-            if (iter0 != calOutStr.sampleSynOutMap.end() && refLoci == iter1->first) {  // If so, assign the number corresponding to the iterator
-                preSynNumTmp = iter1->second;
-            } else if (iter0 != calOutStr.sampleSynOutMap.end() && iter2 != iter0->second.end() && refLoci == iter2->first) {  // Go to the next node and update the iterator
-                iter1++;  // update iterator
-                iter2++;  // update iterator
-
-                preSynNumTmp = iter1->second;  // Update coordinates
-            }
-
-            // site frequency overlay
-            SynNumVec[refLoci - 1] += preSynNumTmp;
-
-            // debug
-            if (DEBUG_ENABLED) {
-                if (preSynNumTmp > 0) {
-                    debug_stream() << chromosome << " " << refLoci << " " << calOutStr.sampleName << " " << preSynNumTmp << " " << iter3->second.at(refLoci) << endl;
-                }
-            }
-        }
+        const double cov = L > 0 ? static_cast<double>(st.syn) / static_cast<double>(L) : 0.0;
+        lo = std::min(lo, cov), hi = std::max(hi, cov);
+        n_flip += qry[s].flip;
+        if (st.rv >= 0.35 && st.rv <= 0.65)
+            warning_stream() << smp[s].name << " on " << name << ": reverse blocks cover " << 100.0 * st.rv << "% of the aligned reference" << (qry[s].flip ? " (flipped)" : "")
+                             << "; the orientation is unclear\n";
+        rows.push_back({smp[s].name, qry[s].name, format_count(qry[s].len), format_count(st.n_blk), format_count(st.n_synal), format_fixed(100.0 * st.rv, 2),
+                        format_fixed(100.0 * cov, 2), format_count(n_junc), !qry[s].present ? "MISSING" : qry[s].flip ? "flipped" : "present"});
     }
-
-    // ------ Insertions ------
-    for (auto& refStartAveSynMapIter : calOutStr.sampleSynOutInsMap) {  // map<chr, map<refLoci, synNumAve> >
-        for (auto & StartAveSynIter : refStartAveSynMapIter.second) {  // map<refLoci, synNumAve>
-            auto& LociAveSynNumInsMap = chrLociAveSynNumInsMap[refStartAveSynMapIter.first];
-            auto findIter = LociAveSynNumInsMap.find(StartAveSynIter.first);
-            if (findIter == LociAveSynNumInsMap.end()) {
-                LociAveSynNumInsMap[StartAveSynIter.first] = StartAveSynIter.second;
-            } else {
-                findIter->second += StartAveSynIter.second;
-            }
-        }
-    }
-
-    return 0;
+    debug_stream() << "Samples on " << name << ":\n";
+    debug_lines(format_table({"Sample", "Sequence", "Length", "Blocks", "Syntenic blocks", "Reverse %", "SYN %", "Junctions", "State"}, rows, "ccccccccc", "llnnnnnnl"));
+    ss.len = L, ss.n_present = n_present, ss.n_missing = n - n_present, ss.n_flip = n_flip, ss.lo = lo, ss.hi = hi;
+    log_stream() << "  - Genomes: " << format_count(n_present) << " present, " << format_count(n - n_present) << " missing\n";
+    return jn;
 }
 
-
-// Compute and write syntenic diversity, merging samples as their tasks finish (low memory).
-int CALNAME::calculate(
-    const map<string, uint32_t> & refLenMap,
-    const vector<string> & refChrOrder,
-    const SYNCOOR & SynCoorTmp,
-    const map<string, map<string, string> > & sampleSampleSyriMap,
-    const map<string, string> & alignsMap,
-    const unordered_map<string, unordered_map<uint32_t, unordered_map<string, tuple<uint32_t, uint32_t> > > > & insChrStartSampleLociTupMap,
-    const uint32_t & allSynNum,
-    const string & outputFileName,
-    uint32_t threads,
-    size_t bufferSize
-) {
-    // final result
-    map<string, vector<uint32_t> > chrSynNumVecMap;  // map<chr, vector<synNum> >
-    map<string, map<uint32_t, float> > chrLociAveSynNumInsMap;  // map<refChr, map<refStart, aveSynSum> >
-
-    // ------ Calculate syntenic diversity ------
-    // process pool
-    ThreadPool pool(threads);
-    const size_t MAX_THREADS_NUM = threads * 2;  // The most stored element in a multi-threaded vector, write out when it is greater than
-
-    // Save the results of multiple threads
-    /*
-        map<string, map<uint32_t, uint32_t> > sampleSynOutMap;  // map<chr, map<refLoci, synNum> >
-        map<string, map<uint32_t, string> > sampleSynOutMapTmp;  // map<chr, map<refLoci, sampleName> >  name2:pos1-pos2;name3:pos1-pos3
-    */
-    vector<future<CALSTRUCTURE> > calOutStrFutureVec;
-    ProgressTracker progress(SynCoorTmp.sampleNameVec.size() - 1);  // one task per sample but the last
-
-    // sample name
-    for (const auto& iter1 : SynCoorTmp.sampleNameVec) {  // vector<sampleName>
-        string sampleNameTmp = iter1;
-
-        // last sample skipped
-        if (sampleNameTmp == SynCoorTmp.sampleNameVec.back()) continue;
-
-        // Submit and save results in multiple threads
-        calOutStrFutureVec.push_back(
-            pool.submit(
-                calculate_run,
-                sampleNameTmp,
-                ref(refLenMap),
-                ref(refChrOrder),
-                ref(SynCoorTmp),
-                ref(sampleSampleSyriMap),
-                ref(alignsMap),
-                ref(insChrStartSampleLociTupMap),
-                bufferSize
-            )
-        );
-
-        // If the length of calOutStrVecTmp is greater than the threshold, write it first and then submit the task
-        if (calOutStrFutureVec.size() >= MAX_THREADS_NUM) {
-            // Traversing the results returned by multiple threads
-            for (auto&& calOutStrFuture : calOutStrFutureVec) {  // vector<future<CALSTRUCTURE> >
-                CALSTRUCTURE calOutStr = calOutStrFuture.get();  // future<CALSTRUCTURE>
-                // merged result
-                merge(calOutStr, refLenMap, chrSynNumVecMap, chrLociAveSynNumInsMap);
-                progress.hit();
+void count_states(const CalOpt& opt, const Ref& ref, int tid, const std::vector<Sample>& smp, const std::vector<Query>& qry, const Groups& grp, const std::vector<Unit>& unit, Spool& sp,
+                  SegWriter& w, SeqStat& st) {
+    const int64_t L = ref.seq[tid].len;
+    const int G = static_cast<int>(grp.name.size());
+    std::vector<int> ps, ng(G, 0);
+    for (int s = 0; s < static_cast<int>(smp.size()); ++s) {
+        if (!qry[s].present) continue;
+        ps.push_back(s);
+        if (grp.of[s] >= 0) ++ng[grp.of[s]];
+    }
+    {
+        ThreadPool pool(opt.threads);
+        pool.parallel_for(ps.size(), [&](size_t i) {
+            spool_flush(sp, SP_GRP, ps[i]);
+            std::vector<GrpRun> g(1024);
+            size_t k = 0;
+            while (uint64_t got = spool_read(sp, SP_GRP, ps[i], k * sizeof(GrpRun), g.data() + k, (g.size() - k) * sizeof(GrpRun)))
+                if ((k += got / sizeof(GrpRun)) == g.size()) g.resize(2 * k);
+            g.resize(k);
+            merge_runs(g);
+            spool_put(sp, SP_GRPS, ps[i], g.data(), g.size() * sizeof(GrpRun));
+        });
+    }
+    // ------ Pairs ------
+    const int na = G > 0 ? G + 2 : 1;
+    std::vector<int64_t> pairs(na, 0), syn(na, 0);
+    pairs[0] = c2(1 + static_cast<int64_t>(ps.size()));
+    int64_t nu = 0;
+    for (int g = 0; g < G; ++g) {
+        pairs[2 + g] = c2(ng[g]);
+        if (ng[g] >= 2) nu += ng[g];
+    }
+    if (G > 0) pairs[1] = c2(nu);
+    // ------ Merge the labels of the samples ------
+    struct Cursor {
+        Stream<BaseRun> base;
+        Stream<GrpRun> grp;
+        BaseRun b;
+        GrpRun g;
+        bool has_g;
+        int32_t lab;
+    };
+    std::unordered_map<uint64_t, int64_t> cnt;
+    cnt.reserve(3 * ps.size() + 1);
+    auto key = [](int k, int32_t lab) { return static_cast<uint64_t>(k) << 32 | static_cast<uint32_t>(lab); };
+    cnt[key(0, ST_SYN)] = 1;
+    auto relabel = [&](int s, int32_t x, int32_t y) {
+        if (x == y) return;
+        const int g = grp.of[s] >= 0 && ng[grp.of[s]] >= 2 ? grp.of[s] : -1, ks[3] = {0, 1, 2 + g};
+        for (int t = 0; t < (g >= 0 ? 3 : 1); ++t) {
+            const int k = ks[t];
+            if (x != ST_LONE) {
+                auto it = cnt.find(key(k, x));
+                syn[k] -= --it->second;
+                if (it->second == 0) cnt.erase(it);
             }
-
-            calOutStrFutureVec.clear();
-            vector<future<CALSTRUCTURE> >().swap(calOutStrFutureVec);
-
-            malloc_trim(0); // 0 is for heap memory
+            if (y != ST_LONE) syn[k] += cnt[key(k, y)]++;
         }
-    }
-
-    // The last combined results
-    if (calOutStrFutureVec.size() > 0) {
-        // Traversing the results returned by multiple threads
-        for (auto&& calOutStrFuture : calOutStrFutureVec) {  // vector<future<CALSTRUCTURE> >
-            CALSTRUCTURE calOutStr = calOutStrFuture.get();  // future<CALSTRUCTURE>
-            // merged result
-            merge(calOutStr, refLenMap, chrSynNumVecMap, chrLociAveSynNumInsMap);
-            progress.hit();
+    };
+    auto label_at = [&](Cursor& c, int64_t p) -> int64_t {
+        if (c.b.st != ST_ACT) {
+            c.lab = c.b.st;
+            return c.b.p1;
         }
-        calOutStrFutureVec.clear();
-        vector<future<CALSTRUCTURE> >().swap(calOutStrFutureVec);
-
-        malloc_trim(0); // 0 is for heap memory
-    }
-
-    progress.finish();
-
-    // ------ Save the result (positions on the reference) ------
-    stage_stream() << "Writing the results " << describe_outputs(outputFileName) << " ...\n";
-
-    SAVE SAVEClass(outputFileName);
-
-    stringstream outStream;  // Use stringstream instead of string concatenation
-    static const streamoff CACHE_SIZE = 1024 * 1024 * 10; // Cache size is 10mb
-    outStream << "#CHROM\tPOS\tAll_States\tSyntenic_States\tSyntenic_Diversity\n";
-
-    for (const auto& [chromosome, SynNumVec] : chrSynNumVecMap) {  // map<chr, vector<synNum> >
-        uint32_t loci = 1;
-        for (const auto& synNum : SynNumVec) {  // vector<synNum>
-            outStream << chromosome << "\t" << loci << "\t" << allSynNum << "\t" << synNum << "\t" << 1.0 - synNum/(double)allSynNum << "\n";
-
-            if (outStream.tellp() >= CACHE_SIZE) {  // Cache size is 10mb
-                string outTxt = outStream.str();
-                SAVEClass.save(outTxt);
-                // empty stringstream
-                outStream.str(string());
-                outStream.clear();
-            }
-            ++loci;
+        while (c.has_g && c.g.p1 <= p) c.has_g = c.grp.next(sp, c.g);
+        if (c.has_g && c.g.p0 <= p) {
+            c.lab = c.g.rep;
+            return std::min(c.b.p1, c.g.p1);
         }
-
-        if (outStream.tellp() > 0) {  // write one last time
-            string outTxt = outStream.str();
-            SAVEClass.save(outTxt);
-            // empty stringstream
-            outStream.str(string());
-            outStream.clear();
+        c.lab = ST_LONE;
+        return c.has_g ? std::min(c.b.p1, c.g.p0) : c.b.p1;
+    };
+    using Event = std::pair<int64_t, int>;
+    std::priority_queue<Event, std::vector<Event>, std::greater<Event>> heap;
+    std::vector<Cursor> cur;
+    cur.reserve(ps.size());
+    for (size_t i = 0; i < ps.size(); ++i) {
+        cur.push_back({{SP_BASE, ps[i]}, {SP_GRPS, ps[i]}, {}, {}, false, ST_LONE});
+        Cursor& c = cur.back();
+        c.base.next(sp, c.b);
+        c.has_g = c.grp.next(sp, c.g);
+        const int64_t end = label_at(c, 0);
+        relabel(ps[i], ST_LONE, c.lab);
+        if (end < L) heap.push({end, static_cast<int>(i)});
+    }
+    // ------ Rows ------
+    std::vector<std::vector<int64_t>> up(unit.size()), us(unit.size());
+    const std::vector<int64_t> zero(na, 0);
+    for (size_t k = 0; k < unit.size(); ++k)
+        if (unit[k].kind == RG_WHOLE) unit_counts(unit[k], grp, up[k], us[k]);
+    size_t m = 0;
+    auto push = [&](int64_t a, int64_t b) {
+        while (a < b) {
+            while (m < unit.size() && unit[m].p1 <= a) ++m;
+            const bool in = m < unit.size() && unit[m].p0 <= a;
+            const int64_t e = std::min(b, m < unit.size() ? (in ? unit[m].p1 : unit[m].p0) : b);
+            const int64_t *P = in ? (unit[m].kind == RG_WHOLE ? up[m].data() : zero.data()) : pairs.data(), *S = in ? (unit[m].kind == RG_WHOLE ? us[m].data() : zero.data()) : syn.data();
+            seg_push(w, a, e, P, S, in ? unit[m].kind : RG_BASE);
+            if (P[0] > 0) st.def += e - a, st.div += static_cast<double>(e - a) * static_cast<double>(P[0] - S[0]) / static_cast<double>(P[0]);
+            a = e;
         }
-    }
-
-    SAVEClass.close();
-
-    // ------ Save the result (insertion) ------
-    string outputFileNameIns = outputFileName;
-    if (!outputFileNameIns.empty()) outputFileNameIns += ".ins";
-    SAVE SAVEInsClass(outputFileNameIns);
-    // total number of samples
-    const uint32_t sampleNum = SynCoorTmp.sampleNameVec.size();
-    // Score
-    outStream << "#Insertion\n#CHROM\tPOS\tSyntenic_Diversity\n";
-    for (auto LociAveSynNumInsMapIter : chrLociAveSynNumInsMap) {  // map<refChr, map<refStart, aveSynSum> >
-        for (auto AveSynNumInsMapIter : LociAveSynNumInsMapIter.second) {  // map<refStart, aveSynSum>
-            outStream << LociAveSynNumInsMapIter.first << "\t" << AveSynNumInsMapIter.first << "\t" << 1.0 - AveSynNumInsMapIter.second/(float)sampleNum << "\n";
-
-            if (outStream.tellp() >= CACHE_SIZE) {  // Cache size is 10mb
-                string outTxt = outStream.str();
-                SAVEInsClass.save(outTxt);
-                // empty stringstream
-                outStream.str(string());
-                outStream.clear();
-            }
+    };
+    seg_begin(w, ref.seq[tid]);
+    int64_t open = 0;
+    while (!heap.empty()) {
+        const int64_t x = heap.top().first;
+        push(open, x);
+        while (!heap.empty() && heap.top().first == x) {
+            const int i = heap.top().second;
+            heap.pop();
+            Cursor& c = cur[i];
+            if (x == c.b.p1) c.base.next(sp, c.b);
+            const int32_t old = c.lab;
+            const int64_t end = label_at(c, x);
+            relabel(ps[i], old, c.lab);
+            if (end < L) heap.push({end, i});
         }
+        open = x;
     }
-
-    if (outStream.tellp() > 0) {  // write one last time
-        string outTxt = outStream.str();
-        SAVEInsClass.save(outTxt);
-        // empty stringstream
-        outStream.str(string());
-        outStream.clear();
-    }
-    SAVEInsClass.close();
-
-    // Close the thread pool
-    pool.stop();
-
-    return 0;
+    push(open, L);
+    seg_end(w);
 }
 
-
-// ------ Quick mode ------
-
-// The per-base totals and insertion scores of one chromosome from the results of all samples.
-tuple<string, vector<uint32_t>, map<uint32_t, float> > CALNAME::merge_fast(
-    string chromosome,
-    uint32_t chrLen,
-    const vector<CALSTRUCTURE> & CALSTRUCTUREVec
-) {
-    // save result
-    vector<uint32_t> synOutVecTmp(chrLen, 0);  //  vector<synNum>
-
-    map<uint32_t, float> LociAveSynNumInsMap;  // Save the final result map<refStart, synNumAve> (insertion)
-
-    // ------ Positions on the reference ------
-    for (const auto& CALSTRUCTURETmp : CALSTRUCTUREVec) {  // vector<CALSTRUCTURE>
-        // Iterator corresponding to chromosome
-        map<string, map<uint32_t, uint32_t> >::const_iterator iter0 = CALSTRUCTURETmp.sampleSynOutMap.find(chromosome);
-        map<string, map<uint32_t, string> >::const_iterator iter3 = CALSTRUCTURETmp.sampleSynOutMapTmp.find(chromosome);
-
-        // A chromosome without change points adds nothing
-        if (iter0 == CALSTRUCTURETmp.sampleSynOutMap.end() || iter0->second.empty()) {
+void log_summary(const Ref& ref, const std::vector<SeqStat>& st) {
+    const size_t MAX_ROWS = 50;
+    std::vector<std::vector<std::string>> rows;
+    SeqStat o;
+    size_t n_other = 0;
+    auto pct = [](double x) {
+        char t[16];
+        std::snprintf(t, sizeof(t), "%.1f", 100 * x);
+        return std::string(t);
+    };
+    auto row = [&](const std::string& name, const SeqStat& x, bool cov) {
+        return std::vector<std::string>{name, format_count(x.len), format_count(x.n_present), format_count(x.n_missing), format_count(x.n_flip),
+                                        cov && x.hi >= x.lo ? pct(x.lo) + "-" + pct(x.hi) : "", format_count(x.n_junc), format_count(x.n_aligned),
+                                        format_count(x.whole), format_count(x.skip), x.def ? format_float(x.div / static_cast<double>(x.def)) : "NA"};
+    };
+    for (size_t t = 0; t < st.size(); ++t) {
+        if (t < MAX_ROWS) {
+            rows.push_back(row(ref.seq[t].name, st[t], true));
             continue;
         }
-
-        // Temporary iterator that records the scores of the current and next positions
-        map<uint32_t, uint32_t>::const_iterator iter1 = iter0->second.begin();
-        map<uint32_t, uint32_t>::const_iterator iter2 = std::next(iter1);
-
-        // Record the synNum of the previous node
-        uint32_t preSynNumTmp = 0;
-
-        // Circular chromosome length, each position added separately
-        for (uint32_t refLoci = 1; refLoci < chrLen + 1; refLoci++) {
-            // Determine whether the current position points to the first iterator
-            if (iter0 != CALSTRUCTURETmp.sampleSynOutMap.end() && refLoci == iter1->first) {  // If so, assign the number corresponding to the iterator
-                preSynNumTmp = iter1->second;
-            } else if (iter0 != CALSTRUCTURETmp.sampleSynOutMap.end() && iter2 != iter0->second.end() && refLoci == iter2->first) {  // Go to the next node and update the iterator
-                iter1++;  // update iterator
-                iter2++;  // update iterator
-
-                preSynNumTmp = iter1->second;  // Update coordinates
-            }
-
-            // site frequency overlay
-            synOutVecTmp[refLoci - 1] += preSynNumTmp;
-
-            // debug
-            if (DEBUG_ENABLED) {
-                if (preSynNumTmp > 0)
-                {
-                    debug_stream() << chromosome << " " << refLoci << " " << CALSTRUCTURETmp.sampleName << " " << preSynNumTmp << " " << iter3->second.at(refLoci) << endl;
-                }
-            }
-        }
+        const SeqStat& x = st[t];
+        ++n_other, o.len += x.len, o.n_present += x.n_present, o.n_missing += x.n_missing, o.n_flip += x.n_flip, o.n_junc += x.n_junc, o.n_aligned += x.n_aligned;
+        o.whole += x.whole, o.skip += x.skip, o.def += x.def, o.div += x.div;
     }
-
-    // ------ Insertions ------
-    for (const auto& calOutStr : CALSTRUCTUREVec) {  // vector<calOutStr>, in sample order
-        const auto insIter = calOutStr.sampleSynOutInsMap.find(chromosome);  // map<chr, map<refLoci, synNumAve> >
-        if (insIter == calOutStr.sampleSynOutInsMap.end()) continue;
-        for (const auto& StartAveSynIter : insIter->second) {  // map<refLoci, synNumAve>
-            auto findIter = LociAveSynNumInsMap.find(StartAveSynIter.first);
-            if (findIter == LociAveSynNumInsMap.end()) {
-                LociAveSynNumInsMap[StartAveSynIter.first] = StartAveSynIter.second;
-            } else {
-                findIter->second += StartAveSynIter.second;
-            }
-        }
-    }
-
-    return make_tuple(chromosome, move(synOutVecTmp), move(LociAveSynNumInsMap));
-}
-
-
-// Compute and write syntenic diversity, keeping all samples and merging chromosomes in parallel (fast mode).
-int CALNAME::calculate_fast(
-    const map<string, uint32_t> & refLenMap,
-    const vector<string> & refChrOrder,
-    const SYNCOOR & SynCoorTmp,
-    const map<string, map<string, string> > & sampleSampleSyriMap,
-    const map<string, string> & alignsMap,
-    const unordered_map<string, unordered_map<uint32_t, unordered_map<string, tuple<uint32_t, uint32_t> > > > & insChrStartSampleLociTupMap,
-    const uint32_t & allSynNum,
-    const string & outputFileName,
-    uint32_t threads,
-    size_t bufferSize
-) {
-    // ------ Calculate syntenic diversity ------
-    // Results of the sample tasks, used by the merge tasks: declared before the pool so the workers finish first
-    vector<CALSTRUCTURE> CALSTRUCTUREVecTmp;
-
-    // thread pool
-    ThreadPool pool(threads);
-
-    // Save multi-threaded results
-    /*
-        map<string, map<uint32_t, uint32_t> > sampleSynOutMap;  // map<chr, map<refLoci, synNum> >
-        map<string, map<uint32_t, string> > sampleSynOutMapTmp;  // map<chr, map<refLoci, sampleName> >  name2:pos1-pos2;name3:pos1-pos3
-    */
-    vector<future<CALSTRUCTURE> > calOutStrVecTmp;
-
-    // sample name
-    for (const auto& iter1 : SynCoorTmp.sampleNameVec) {  // vector<sampleName>
-        string sampleNameTmp = iter1;
-
-        // last sample skipped
-        if (sampleNameTmp == SynCoorTmp.sampleNameVec[SynCoorTmp.sampleNameVec.size() - 1]) {
-            continue;
-        }
-
-        // Submit and save results through multiple threads
-        calOutStrVecTmp.push_back(
-            pool.submit(
-                calculate_run,
-                sampleNameTmp,
-                ref(refLenMap),
-                ref(refChrOrder),
-                ref(SynCoorTmp),
-                ref(sampleSampleSyriMap),
-                ref(alignsMap),
-                ref(insChrStartSampleLociTupMap),
-                bufferSize
-            )
-        );
-    }
-
-    // Multi-threaded result saving
-    ProgressTracker progress(calOutStrVecTmp.size());
-    for (size_t i = 0; i < calOutStrVecTmp.size(); i++) {
-        CALSTRUCTUREVecTmp.push_back(calOutStrVecTmp[i].get());
-        progress.hit();
-    }
-    progress.finish();
-    calOutStrVecTmp.clear();
-    vector<future<CALSTRUCTURE> >().swap(calOutStrVecTmp);
-    malloc_trim(0);    // 0 is for heap memory
-
-
-    // ------ Merge the result ------
-    stage_stream() << "Merging the samples and writing the results " << describe_outputs(outputFileName) << " ...\n";
-    vector<future<tuple<string, vector<uint32_t>, map<uint32_t, float> > > > mergeOutVec;
-    for (const auto& iter1 : refLenMap) {  // map<chromosome, length>
-        string chromosome = iter1.first;
-        uint32_t chrLen = iter1.second;
-
-        // Submit and save results through multiple threads
-        mergeOutVec.push_back(
-            pool.submit(
-                merge_fast,
-                chromosome,
-                chrLen,
-                ref(CALSTRUCTUREVecTmp)
-            )
-        );
-    }
-
-
-    // ------ Save the result ------
-    string outputFileNameIns = outputFileName;
-    if (!outputFileNameIns.empty()) outputFileNameIns += ".ins";
-
-    SAVE SAVEClass(outputFileName);
-    SAVE SAVEInsClass(outputFileNameIns);
-
-    stringstream outStream; // Use stringstream instead of string concatenation
-    stringstream outStreamIns; // Use stringstream instead of string concatenation
-    static const streamoff CACHE_SIZE = 1024 * 1024 * 10; // Cache size is 10mb
-    // total number of samples
-    const uint32_t sampleNum = SynCoorTmp.sampleNameVec.size();
-    outStream << "#CHROM\tPOS\tAll_States\tSyntenic_States\tSyntenic_Diversity\n";
-    outStreamIns << "#Insertion\n#CHROM\tPOS\tSyntenic_Diversity\n";
-
-    for (size_t i = 0; i < mergeOutVec.size(); ++i) {  // vector<future<tuple<string, vector<uint32_t> > > >
-        auto [chromosome, calOutVec, LociAveSynNumInsMap] = mergeOutVec[i].get();  // Get multi-threaded results
-
-        // ------ Positions on the reference ------
-        uint32_t loci = 1;
-        for (const auto& calOut : calOutVec) {  // // vector<uint32_t>
-            outStream << chromosome << "\t" << loci << "\t" << allSynNum << "\t" << calOut << "\t" << 1.0 - calOut/(double)allSynNum << "\n";
-
-            if (outStream.tellp() >= CACHE_SIZE) {  // Cache size is 10mb
-                string outTxt = outStream.str();
-                SAVEClass.save(outTxt);
-                // Clear stringstream
-                outStream.str(string());
-                outStream.clear();
-            }
-            ++loci;
-        }
-
-        if (outStream.tellp() > 0) {  // Write for the last time
-            string outTxt = outStream.str();
-            SAVEClass.save(outTxt);
-            // Clear stringstream
-            outStream.str(string());
-            outStream.clear();
-        }
-
-        // insertion
-        for (auto AveSynNumInsMapIter : LociAveSynNumInsMap) {  // map<refStart, aveSynSum> (insertion)
-            outStreamIns << chromosome << "\t" << AveSynNumInsMapIter.first << "\t" << 1.0 - AveSynNumInsMapIter.second/(float)sampleNum << "\n";
-
-            if (outStreamIns.tellp() >= CACHE_SIZE) {  // Cache size is 10mb
-                string outTxt = outStreamIns.str();
-                SAVEInsClass.save(outTxt);
-                // empty stringstream
-                outStreamIns.str(string());
-                outStreamIns.clear();
-            }
-        }
-
-        if (outStreamIns.tellp() > 0) {  // write one last time
-            string outTxt = outStreamIns.str();
-            SAVEInsClass.save(outTxt);
-            // empty stringstream
-            outStreamIns.str(string());
-            outStreamIns.clear();
-        }
-    }
-
-    SAVEClass.close();
-    SAVEInsClass.close();
-
-    // Close thread pool
-    pool.stop();
-
-    return 0;
+    if (n_other) rows.push_back(row(format_count(n_other) + " more", o, false));
+    stage_stream() << "Summary of the reference sequences ...\n";
+    log_lines(format_table({"Sequence", "Length", "Present", "Missing", "Flipped", "SYN %", "Junctions", "Pairs aligned", "Whole bp", "Skipped bp", "Diversity"}, rows,
+                           "ccccccccccc", "lnnnnnnnnnn"));
 }

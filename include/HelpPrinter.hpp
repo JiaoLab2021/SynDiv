@@ -11,15 +11,12 @@ public:
     void section(const std::string& title) {
         rows_.push_back({title + ":", "", "", true});
     }
-
     void line(const std::string& option, const std::string& type, const std::string& description) {
         rows_.push_back({option, type, description, false});
     }
-
     void blank() {
         rows_.push_back({"", "", "", true});
     }
-
     void print(std::ostream& out) const {
         std::size_t option_width = 0;
         std::size_t type_width = 0;
@@ -30,7 +27,6 @@ public:
         }
         option_width += 4;
         if (type_width != 0) type_width += 4;
-
         for (const auto& row : rows_) {
             if (row.plain) {
                 out << row.option << '\n';
@@ -49,6 +45,5 @@ private:
         std::string description;
         bool plain;
     };
-
     std::vector<Row> rows_;
 };
