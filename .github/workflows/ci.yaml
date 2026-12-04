@@ -54,8 +54,8 @@ jobs:
         S=$RUNNER_TEMP/syndiv/bin
         T=$GITHUB_WORKSPACE/test
         same() {
-            zcat "$1" | grep -v '^##Command\|^##Options' > new.txt
-            zcat "$2" | grep -v '^##Command\|^##Options' > expected.txt
+            zcat "$1" | grep -v '^##Version\|^##Command\|^##Options' > new.txt
+            zcat "$2" | grep -v '^##Version\|^##Command\|^##Options' > expected.txt
             diff new.txt expected.txt
         }
         mkdir -p $RUNNER_TEMP/run && cd $RUNNER_TEMP/run

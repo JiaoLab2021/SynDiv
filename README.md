@@ -9,31 +9,45 @@ SynDiv computes syntenic diversity from genome assemblies: for each reference se
 
 ## Installation
 
+### Install via conda
+
 ```shell
 conda create -n syndiv -c duzezhen -c conda-forge syndiv
 ```
 
-From source (Linux, CMake 3.15+, GCC 8+, zlib):
+Tab completion is loaded by `conda activate syndiv`.
+
+### Building on Linux
 
 ```shell
 git clone --recursive https://github.com/JiaoLab2021/SynDiv.git
 cd SynDiv
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/path/to/SynDiv
-cmake --build build -j 4 && cmake --install build
-echo 'export PATH="/path/to/SynDiv/bin:$PATH"' >> ~/.bashrc
-echo 'source /path/to/SynDiv/bin/completion/syndiv.bash' >> ~/.bashrc  # Tab completion
-source ~/.bashrc
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j 8
+```
+
+Add to `~/.bashrc`:
+
+```shell
+export PATH="/path/to/SynDiv/build:$PATH"
+_syndiv_completion_file="/path/to/SynDiv/completion/syndiv.bash"
+if [[ -f "$_syndiv_completion_file" ]]; then
+    source "$_syndiv_completion_file"
+fi
+unset _syndiv_completion_file
 ```
 
 ## Usage
 
 ```shell
-# FASTA files (plain or bgzip)
-SynDiv cal -r ref.fa -g a.fa b.fa.gz -t 16
-# one FASTA path per line; Fst; insertions
-SynDiv cal -r ref.fa -g genomes.txt --groups groups.tsv --ins
+# FASTA files
+SynDiv cal -t 16 -r ref.fa -g a.fa b.fa.gz
+# one FASTA path per line; Fst
+SynDiv cal -t 16 -r ref.fa -g genomes.txt --groups groups.tsv
 # compare centromeres as whole sequences
-SynDiv cal -r ref.fa -g genomes.txt --whole cen.bed
+SynDiv cal -t 16 -r ref.fa -g genomes.txt --whole cen.bed
+# skip centromere regions
+SynDiv cal -t 16 -r ref.fa -g genomes.txt --skip cen.bed
 # window averages
 SynDiv window -i 02-result/out.cal.bed.gz --win_size 10000 -o out_10k.win.bed.gz
 ```

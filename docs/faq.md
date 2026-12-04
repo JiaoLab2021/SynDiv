@@ -16,7 +16,7 @@
 : Nothing was matched, or its syntenic alignments cover under 10%. Run with `-d`.
 
 **"GLIBCXX_... not found"**
-: See the RPATH note in [Installation](installation.md#from-source), or use conda.
+: See the RPATH note in [Installation](installation.md#building-on-linux), or use conda.
 
 **Can I give my own alignments?**
 : No. SynDiv maps the genomes itself so that all alignments use the same settings.

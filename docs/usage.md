@@ -8,8 +8,8 @@ SynDiv window -i FILE [options]           # average a cal result in other window
 ## cal
 
 ```shell
-SynDiv cal -r ref.fa -g genomes.txt -t 16
-SynDiv cal -r ref.fa -g genomes.txt --groups groups.tsv --ins --whole cen.bed -t 16
+SynDiv cal -t 16 -r ref.fa -g genomes.txt
+SynDiv cal -t 16 -r ref.fa -g genomes.txt --groups groups.tsv --ins --whole cen.bed
 ```
 
 `-h` shows the common options, `-H` all of them:
