@@ -3,7 +3,7 @@
 ## Install via conda
 
 ```shell
-conda create -n syndiv -c duzezhen -c conda-forge syndiv
+conda create -n syndiv -c conda-forge -c bioconda syndiv
 conda activate syndiv
 ```
 
