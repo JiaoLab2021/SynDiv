@@ -1,0 +1,13 @@
+build/
+cmake-build*/
+.DS_Store
+.vscode/settings.json
+CMakeCache.txt
+CMakeFiles/
+Makefile
+cmake_install.cmake
+install_manifest.txt
+/SynDiv
+/conda_build/
+docs/_build/
+/test_run/

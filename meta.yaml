@@ -1,34 +1,35 @@
+{% set release = load_file_regex(load_file='include/ProgramMetadata.hpp', regex_pattern='version *= *"([0-9.]+)-r([0-9]+)"', from_recipe_dir=True) %}
+
 package:
   name: syndiv
-  version: 1.1.5
+  version: {{ release.group(1) }}_r{{ release.group(2) }}
 
+# The source must include the submodules external/minimap2 and external/htslib:
+# a clone made with --recursive, or an export of `git ls-files --recurse-submodules`.
 source:
   path: .
 
+build:
+  include_recipe: false
+
 requirements:
   build:
-    - cmake >=3.12
-    - gcc >=7.3.0
-    - python
+    - {{ compiler('c') }}
+    - {{ compiler('cxx') }}
+    - cmake >=3.15
+    - make
+  host:
     - zlib
-    - rhash
 
-  run:
-    - cmake >=3.12
-    - gcc >=7.3.0
-    - python =3.6
-    - zlib
-    - samtools >=1.15
-    - minimap2 >=2.20
-    - pandas
-    - numpy
-    - pysam
-    - psutil
-
-channels:
-    - bioconda
-    - defaults
-    - conda-forge
+test:
+  commands:
+    - SynDiv --version
+    - syndiv --version
+    - SynDiv -h
+    - SynDiv cal -h
+    - SynDiv window -h
+    - test -f "$PREFIX/bin/completion/syndiv.bash"
+    - test -f "$PREFIX/etc/conda/activate.d/syndiv.sh"
 
 about:
   home: https://github.com/JiaoLab2021/SynDiv

@@ -2,55 +2,79 @@ name: CI
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
 
 env:
   BUILD_TYPE: Release
+  CC: gcc-9
+  CXX: g++-9
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    
-    env:
-      DATA_DIR: ./test
-
-    strategy:
-      matrix:
-        cmake-version: [3.12]
-        compiler: [gcc-9]
+    runs-on: ubuntu-24.04
 
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v3
+    - uses: actions/checkout@v4
       with:
-        submodules: 'recursive'
-
-    - name: Print environment info
-      run: |
-        echo "Environment info:"
-        gcc --version
-        g++ --version
-        cmake --version
-        uname -a
+        submodules: recursive
 
     - name: Install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libz-dev build-essential g++-9
+        sudo apt-get install -y build-essential cmake zlib1g-dev gcc-9 g++-9
+        $CXX --version
 
-    - name: Set GCC version
+    - name: Build and install
       run: |
-        sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-9 100
-        sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-9 100
+        cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} -DCMAKE_INSTALL_PREFIX=$RUNNER_TEMP/syndiv
+        cmake --build build -j 2
+        cmake --install build
 
-    - name: Build project
+    - name: Check the installation
       run: |
-        cmake . -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} -DCMAKE_CXX_STANDARD=17 -DCMAKE_CXX_FLAGS="-include cstdint"
-        make
+        S=$RUNNER_TEMP/syndiv/bin
+        cd /
+        $S/SynDiv --version
+        test "$(readlink $S/syndiv)" = SynDiv
+        test "$($S/syndiv --version)" = "$($S/SynDiv --version)"
+        $S/SynDiv -h > /dev/null
+        $S/SynDiv cal -h > /dev/null
+        $S/SynDiv cal -H > /dev/null
+        $S/SynDiv window -h > /dev/null
+        bash -n $S/completion/syndiv.bash
 
-    - name: Run tests
+    - name: Run the test
       run: |
-        echo "Testing"
-        # ./graphvcf count -v $DATA_DIR/test.vcf.gz
+        S=$RUNNER_TEMP/syndiv/bin
+        T=$GITHUB_WORKSPACE/test
+        same() {
+            zcat "$1" | grep -v '^##Version\|^##Command\|^##Options' > new.txt
+            zcat "$2" | grep -v '^##Version\|^##Command\|^##Options' > expected.txt
+            diff new.txt expected.txt
+        }
+        mkdir -p $RUNNER_TEMP/run && cd $RUNNER_TEMP/run
+        cal() {
+            $S/SynDiv cal --reference $T/genome/refgenome.fa --genomes $T/genome/{An-1,C24,Cvi,Eri,Kyo,Ler,Sha}.fa \
+                --groups $T/groups.tsv --ins --threads 2 --prefix test "$@"
+        }
+        cal
+        for f in cal ins win fst; do
+            test -s 02-result/test.$f.bed.gz.csi
+            same 02-result/test.$f.bed.gz $T/expected/test.$f.bed.gz
+        done
+        test -s 02-result/test.html
+        cal --resume 2> resume.log
+        grep -q 'Skipped: cal.bed.gz' resume.log
+        $S/SynDiv window --input 02-result/test.cal.bed.gz --output window.win.bed.gz
+        test -s window.win.bed.gz.csi
+        same window.win.bed.gz $T/expected/test.win.bed.gz
+        if $S/SynDiv cal -r missing.fa -g $T/genome/An-1.fa -p fail; then
+            echo "a missing reference must fail"
+            exit 1
+        fi

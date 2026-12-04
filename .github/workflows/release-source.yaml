@@ -1,0 +1,110 @@
+name: Release source archive
+
+on:
+  release:
+    types: [published, released]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag (e.g. v1.2-r10)
+        required: true
+        type: string
+
+jobs:
+  upload-source:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: release-source-${{ github.event.release.tag_name || inputs.tag }}
+    outputs:
+      sha256: ${{ steps.upload.outputs.sha256 }}
+      stable: ${{ steps.upload.outputs.stable }}
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Package the tagged source and submodules
+        shell: bash
+        run: |
+          # A manual run can package a tag that predates this workflow.
+          git show "$GITHUB_SHA:.github/scripts/package_release.sh" > "$RUNNER_TEMP/package_release.sh"
+          bash "$RUNNER_TEMP/package_release.sh" "$RELEASE_TAG"
+
+      - name: Upload source archive
+        id: upload
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${RELEASE_TAG#v}
+          archive="SynDiv-v$version-src.tar.gz"
+          checksum=$(sha256sum "build/$archive")
+          sha256=${checksum%% *}
+          endpoint="repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG"
+          release=$(gh api "$endpoint")
+          asset_digest() {
+              jq -r --arg name "$archive" '.assets[] | select(.name == $name) | (.digest // "unknown")' <<< "$release"
+          }
+
+          digest=$(asset_digest)
+          if [[ -z $digest ]]; then
+              gh release upload "$RELEASE_TAG" "build/$archive" --repo "$GITHUB_REPOSITORY"
+              release=$(gh api "$endpoint")
+              digest=$(asset_digest)
+          fi
+          if [[ $digest == unknown ]]; then
+              gh release download "$RELEASE_TAG" --pattern "$archive" --dir "$RUNNER_TEMP" --repo "$GITHUB_REPOSITORY"
+              downloaded=$(sha256sum "$RUNNER_TEMP/$archive")
+              digest="sha256:${downloaded%% *}"
+          fi
+          if [[ $digest != "sha256:$sha256" ]]; then
+              echo "Release asset is missing or has a different SHA256: $archive" >&2
+              exit 1
+          fi
+          echo "Verified release asset: $archive"
+
+          stable=false
+          if [[ $version =~ ^[0-9]+(\.[0-9]+)+(-r[0-9]+)?$ ]] && jq -e '(.draft or .prerelease) | not' <<< "$release" >/dev/null; then
+              stable=true
+          fi
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          echo "stable=$stable" >> "$GITHUB_OUTPUT"
+
+  update-bioconda:
+    needs: upload-source
+    if: github.repository == 'JiaoLab2021/SynDiv' && needs.upload-source.outputs.stable == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    concurrency: bioconda-syndiv-${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Check out the recipe updater
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Check out the current Bioconda recipe
+        uses: actions/checkout@v4
+        with:
+          repository: bioconda/bioconda-recipes
+          ref: master
+          path: bioconda
+          sparse-checkout: recipes/syndiv
+          persist-credentials: false
+
+      - name: Check or propose the version update
+        working-directory: bioconda
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          SOURCE_SHA256: ${{ needs.upload-source.outputs.sha256 }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.BIOCONDA_PR_TOKEN }}
+        run: '"$CONDA/bin/python" ../.github/scripts/update_bioconda.py'
