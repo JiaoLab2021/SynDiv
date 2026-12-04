@@ -1,7 +1,7 @@
 # SynDiv
 
 <!-- [![GitHub Downloads](https://img.shields.io/github/downloads/JiaoLab2021/SynDiv/total.svg?style=social&logo=github&label=Download)](https://github.com/JiaoLab2021/SynDiv/releases) -->
-<!-- [![BioConda Install](https://img.shields.io/conda/dn/duzezhen/syndiv.svg?style=flag&label=BioConda%20install)](https://anaconda.org/DuZeZhen/syndiv) -->
+[![BioConda Install](https://img.shields.io/conda/dn/bioconda/syndiv.svg?style=flag&label=BioConda%20install)](https://anaconda.org/bioconda/syndiv)
 [![GitHub last commit](https://img.shields.io/github/last-commit/JiaoLab2021/syndiv.svg?label=Last%20commit&logo=github&style=flat)](https://github.com/JiaoLab2021/SynDiv/releases)
 [![Build Status](https://github.com/JiaoLab2021/SynDiv/actions/workflows/ci.yaml/badge.svg)](https://github.com/JiaoLab2021/SynDiv/actions)
 
@@ -12,7 +12,7 @@ SynDiv computes syntenic diversity from genome assemblies: for each reference se
 ### Install via conda
 
 ```shell
-conda create -n syndiv -c duzezhen -c conda-forge syndiv
+conda create -n syndiv -c conda-forge -c bioconda syndiv
 ```
 
 Tab completion is loaded by `conda activate syndiv`.
