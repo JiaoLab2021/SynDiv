@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.2-r10 (all-C++ pipeline) (2026-12-03)
+## v1.2.10 (all-C++ pipeline) (2026-12-03)
 
 ### Added
 
@@ -17,7 +17,7 @@
 - Chromosomes are matched by alignment; names need not match.
 - Synteny comes from minimap2 alignments with the SyRI method in C++; non-syntenic sequences are aligned to representatives instead of all samples.
 - One row per reference segment; results are bgzipped BED-like files with a CSI index.
-- Much faster and smaller; results differ from r9 mainly in centromeres (see the FAQ).
+- Much faster and smaller; results differ from v1.2-r9 mainly in centromeres (see the FAQ).
 
 ### Removed
 

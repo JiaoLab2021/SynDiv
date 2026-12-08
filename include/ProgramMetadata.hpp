@@ -8,7 +8,7 @@ namespace program {
 
 inline constexpr const char* name        = "SynDiv";
 inline constexpr const char* description = "A tool for quick and accurate calculation of syntenic diversity.";
-inline constexpr const char* version     = "1.2-r10";
+inline constexpr const char* version     = "1.2.10";
 inline constexpr const char* build_date  = "2026/12/03";
 inline constexpr const char* author      = "Zezhen Du";
 inline constexpr const char* email       = "dzz0539@gmail.com or dzz0539@163.com";
